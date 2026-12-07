@@ -3,3 +3,6 @@ outs:
   size: 150031008
   hash: md5
   path: ea25_cal_small_after_fixed.split.ms.zip
+  meta:
+    dtype: MSv2
+    tags: astrohack,vla,holography
