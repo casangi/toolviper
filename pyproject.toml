@@ -24,7 +24,9 @@ dependencies = [
     'responses',
     'tabulate',
     'tqdm',
-    'xarray'
+    'xarray',
+    'dvc',
+    'dvc-s3'
 ]
 
 [project.optional-dependencies]
