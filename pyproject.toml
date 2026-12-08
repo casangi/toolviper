@@ -29,10 +29,15 @@ dependencies = [
 
 [project.optional-dependencies]
 test = [
+    'cryptography',
     'pytest',
     'pytest-cov',
     'pytest-html',
     'pre-commit'
+]
+
+hpc = [
+    'cryptography'
 ]
 
 interactive = [
@@ -62,6 +67,7 @@ docs = [
 ]
 
 all = [
+    'cryptography',
     'pre-commit',
     'pytest',
     'pytest-cov',

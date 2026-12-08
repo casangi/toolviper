@@ -7,6 +7,7 @@ being gone; an absent job is checked with sacct, three times).
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shlex
@@ -127,39 +128,59 @@ def submit(script_path: str, extra_args: Iterable[str] = (), run: Runner = subpr
 
 
 def sacct_state(job_id: str, run: Runner = subprocess.run) -> str:
-    """The job's state from the accounting database ("" when unknown)."""
+    """The job's state from the accounting database ("" when unknown). Parsable output (-P), so that a long state
+    is not cut to sacct's column width ("CANCELLED by 123" -> "CANCELLED", not "CANCELLED+")."""
     try:
-        done = run(["sacct", "-n", "-X", "-j", str(job_id), "-o", "State"], capture_output=True, text=True, timeout=60)
+        done = run(["sacct", "-n", "-X", "-P", "-j", str(job_id), "-o", "State"], capture_output=True, text=True,
+                   timeout=60)
     except (OSError, subprocess.SubprocessError):
         return ""
     for line in (done.stdout or "").splitlines():
         if line.strip():
-            return line.split()[0]  # "CANCELLED by 123" -> "CANCELLED"
+            return line.split()[0]
     return ""
 
 
 def wait_for_job(job_id: str, poll_interval: float = 120.0, confirm_gone: int = 3, run: Runner = subprocess.run,
-                 sleep: Callable[[float], None] = time.sleep) -> str:
+                 sleep: Callable[[float], None] = time.sleep, settle_s: float = 1800.0) -> str:
     """Wait until the job has really ended; returns its sacct state.
 
-    squeue errors (an overloaded controller) never end the wait. An absent job is checked with sacct, and only
-    ``confirm_gone`` absent reads in a row end it; a purged job id ("Invalid job id") counts as absent."""
-    absent = 0
+    squeue errors (an overloaded controller) never end the wait. A job squeue does not list is checked with sacct
+    (a blip can hide a running job), and only ``confirm_gone`` absent reads in a row end the wait. A purged job id
+    ("Invalid job id": the controller forgot it, which never happens to a live job) counts as absent whatever sacct
+    says, since a job whose end never reached the accounting database stays RUNNING there forever. Accounting may
+    lag behind the controller, so the final state is then read from sacct for up to ``settle_s`` seconds more; a job
+    accounting still shows as alive (or not at all) after that gets "UNKNOWN", with a warning."""
+    absent, purged = 0, False
     while True:
         done = run(["squeue", "-h", "-j", str(job_id), "-o", "%T"], capture_output=True, text=True)
-        if done.returncode != 0 and "Invalid job id" not in (done.stderr or ""):
+        purged = done.returncode != 0 and "Invalid job id" in (done.stderr or "")
+        if done.returncode != 0 and not purged:
             logger.info(f"squeue failed for job {job_id} (still waiting): {(done.stderr or '').strip()[:160]}")
             absent = 0
         elif done.returncode == 0 and done.stdout.strip():
             absent = 0
-        elif sacct_state(job_id, run) in ALIVE_STATES:
+        elif not purged and sacct_state(job_id, run) in ALIVE_STATES:
             absent = 0
         else:
             absent += 1
             if absent >= confirm_gone:
                 break
         sleep(poll_interval)
-    return sacct_state(job_id, run)
+    state = sacct_state(job_id, run)
+    if not purged:
+        return state
+    polls = max(confirm_gone, math.ceil(settle_s / poll_interval)) if poll_interval > 0 else 2 * confirm_gone
+    for _ in range(polls):
+        if state and state not in ALIVE_STATES:
+            return state
+        sleep(poll_interval)
+        state = sacct_state(job_id, run)
+    if state and state not in ALIVE_STATES:
+        return state
+    logger.warning(f"job {job_id} has left the Slurm controller, but accounting still says {state or 'nothing'} "
+                   f"after {settle_s / 60:.0f} minutes: its outcome is unknown")
+    return "UNKNOWN"
 
 
 def cancel(job_id: str | None, run: Runner = subprocess.run) -> None:
@@ -180,21 +201,28 @@ def require_slurm() -> None:
 
 
 class CancelOnSignal:
-    """While active, SIGHUP and SIGTERM cancel the job (and run ``cleanup``) before the process ends: a login-hosted
-    scheduler must not leave its worker job running when the terminal goes away (run it in tmux)."""
+    """While active, SIGHUP and SIGTERM cancel the job (``job_id``; None: none) and run ``cleanup`` before the process
+    ends: a login-hosted scheduler must not leave its worker jobs running when the terminal goes away (run it in
+    tmux). A signal that is ignored (``nohup``: the process survives the hangup) is left alone; a handler installed
+    before is called after the cleanup."""
 
-    def __init__(self, job_id: str, cleanup: Callable[[], None] | None = None):
+    def __init__(self, job_id: str | None, cleanup: Callable[[], None] | None = None):
         self.job_id, self.cleanup, self.previous = job_id, cleanup, {}
 
     def _handle(self, signum, frame):
+        previous = self.previous.get(signum)
         cancel(self.job_id)
         if self.cleanup:
             self.cleanup()
         self.restore()
+        if callable(previous) and previous not in (signal.default_int_handler,):
+            previous(signum, frame)
         raise SystemExit(128 + signum)
 
     def install(self) -> "CancelOnSignal":
         for sig in (signal.SIGHUP, signal.SIGTERM):
+            if signal.getsignal(sig) is signal.SIG_IGN:
+                continue
             self.previous[sig] = signal.signal(sig, self._handle)
         return self
 

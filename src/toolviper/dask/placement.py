@@ -8,8 +8,12 @@
 * plan one :class:`Placement` per worker (:func:`plan`): its GPU, and its CPU set, which is a share of the cores
   near that GPU (the GPU's socket);
 * start each worker with its placement: ``CUDA_VISIBLE_DEVICES=<GPU UUID>`` and ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` in
-  its Nanny's environment, set before the worker process imports anything, and its CPU set applied to every thread
-  by the worker preload (:func:`dask_setup`) before any task runs;
+  its Nanny's environment, and its CPU set applied to every thread by the worker preload (:func:`dask_setup`) before
+  any task runs. The Nanny sets that environment in the worker process before the Worker and its tasks start, but
+  after the interpreter's start-up imports (the spawned process imports distributed, numpy among it, and runs the
+  script's top level as ``__mp_main__``). So CUDA must not be initialized at a script's top level (keep it under
+  ``if __name__ == "__main__":``), and variables read when a library loads (:data:`LOAD_TIME_ENV`) must be the same
+  for every worker: they are also set before the process starts (``distributed.nanny.pre-spawn-environ``);
 * check every worker after start-up (:func:`worker_report`, :func:`problems`): CUDA sees exactly its GPU and every
   thread runs on its CPUs. A mismatch is an error.
 
@@ -21,13 +25,17 @@ CPUs. A fallback is logged at INFO.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import ctypes
 import dataclasses
+import operator
 import os
 import re
 import shutil
 import socket
+import sys
 import subprocess
 from typing import Any, Iterable
 
@@ -43,7 +51,13 @@ WORKER_GPU_BUS = "TOOLVIPER_WORKER_GPU_BUS"
 #: The worker preload that applies the CPU set (this module: :func:`dask_setup`).
 PRELOAD = "toolviper.dask.placement"
 #: Variables that place OpenMP threads themselves; refused with a CPU placement, which they would contradict.
-OPENMP_PLACEMENT = ("OMP_PROC_BIND", "OMP_PLACES")
+OPENMP_PLACEMENT = ("OMP_PROC_BIND", "OMP_PLACES", "GOMP_CPU_AFFINITY", "KMP_AFFINITY")
+#: Variables a library reads when it loads (thread pools, glibc's allocator), before the Nanny's per-worker
+#: environment reaches the worker; they go into the environment before the worker process starts instead.
+LOAD_TIME_ENV = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+                 "VECLIB_MAXIMUM_THREADS", "GOTO_NUM_THREADS")
+#: Variables that carry the placement; a user's worker_env must not set them when the placement does.
+PLACEMENT_ENV = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")
 #: Variables reported by :func:`worker_report`, besides those of ``worker_env``.
 REPORTED_ENV = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
                 "OPENBLAS_NUM_THREADS", WORKER_CPUS, "VIPER_LOCAL_DIR")
@@ -106,8 +120,76 @@ def cpu_sockets(sysfs: str = "/sys") -> int:
 
 
 def allowed_cpus() -> list[int]:
-    """The CPUs this process may run on (the job step's cgroup cpuset)."""
+    """The CPUs this process may run on (the job step's cgroup cpuset). Linux only."""
+    if not hasattr(os, "sched_getaffinity"):
+        raise ValueError("worker_cpu_affinity needs Linux (os.sched_getaffinity); this is " + sys.platform)
     return sorted(os.sched_getaffinity(0))
+
+
+def start_environment(env: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """What a worker process must start with, not receive later from its Nanny: the variables libraries read when
+    they load (set), and OpenMP placement variables given empty (removed), so an inherited value cannot win. A Nanny
+    spawns its worker from this process's environment and takes its pre-spawn variables from it first."""
+    set_now = {k: v for k, v in env.items() if is_load_time(k)}
+    remove = [k for k in OPENMP_PLACEMENT if k in env and env[k] == ""]
+    return set_now, remove
+
+
+def is_load_time(name: str) -> bool:
+    """Whether a library reads ``name`` when it loads (see :data:`LOAD_TIME_ENV`; also glibc's MALLOC_*)."""
+    return name in LOAD_TIME_ENV or name.startswith("MALLOC_")
+
+
+def check_worker_env(worker_env: dict | None, worker_gpus, worker_cpu_affinity, environ: dict | None = None) -> dict:
+    """``worker_env`` as strings, after refusing what would undo or contradict the placement: placement variables
+    (CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER with worker_gpus; TOOLVIPER_WORKER_* always) and, with a CPU
+    placement, OpenMP's own placement variables (in worker_env or inherited from ``environ``)."""
+    environ = os.environ if environ is None else environ
+    env = {str(k): str(v) for k, v in (worker_env or {}).items()}
+    internal = [k for k in env if k.startswith("TOOLVIPER_WORKER_")]
+    if internal:
+        raise ValueError(f"worker_env must not set {internal}: they carry the placement")
+    if worker_gpus is not None:
+        cuda = [k for k in PLACEMENT_ENV if k in env]
+        if cuda:
+            raise ValueError(f"worker_env sets {cuda}, which worker_gpus sets for each worker")
+    if worker_cpu_affinity is not None:
+        openmp = [k for k in OPENMP_PLACEMENT if binds_openmp(k, env.get(k, environ.get(k)))]
+        if openmp:
+            raise ValueError(f"{openmp} place OpenMP threads themselves, which worker_cpu_affinity already does: "
+                             "unset them (or give worker_env empty values for them, which unsets them in the workers)")
+    return env
+
+
+def binds_openmp(name: str, value: str | None) -> bool:
+    """Whether OpenMP placement variable ``name`` set to ``value`` binds threads to CPUs (OMP_PROC_BIND=false and a
+    KMP_AFFINITY of type none or disabled do not; an empty or missing value does not)."""
+    if not value:
+        return False
+    if name == "OMP_PROC_BIND":
+        return value.strip().lower() not in ("false",)
+    if name == "KMP_AFFINITY":
+        return not ({"none", "disabled"} & {part.strip().lower() for part in value.split(",")})
+    return True
+
+
+def _positions(worker_gpus):
+    """worker_gpus with any non-string sequence (tuple, numpy array) as a list of Python ints."""
+    if worker_gpus is None or isinstance(worker_gpus, str):
+        return worker_gpus
+    try:
+        items = list(worker_gpus)
+    except TypeError:
+        raise ValueError(f"worker_gpus={worker_gpus!r}: 'all' or a non-empty list of GPU positions") from None
+    out = []
+    for item in items:
+        if isinstance(item, bool):
+            raise ValueError(f"worker_gpus={worker_gpus!r}: GPU positions are integers")
+        try:
+            out.append(operator.index(item))
+        except TypeError:
+            raise ValueError(f"worker_gpus={worker_gpus!r}: GPU positions are integers") from None
+    return out
 
 
 def physical_cores(cpus: Iterable[int], sysfs: str = "/sys") -> list[list[int]]:
@@ -267,6 +349,20 @@ def gpu_cpus(gpu: Gpu, online: list[int], topo: dict[int, str] | None = None, cp
 
 # ------------------------------------------------------------------ the plan
 
+#: A cluster profile's {nvidia-smi index: CPU list}, the last source for "gpu_socket" when no map is passed to
+#: :func:`plan`; set with :func:`profile_cpu_map` (toolviper.dask.hpc's one-node mode, through local_client).
+PROFILE_CPU_MAP: contextvars.ContextVar[dict | None] = contextvars.ContextVar("PROFILE_CPU_MAP", default=None)
+
+
+@contextlib.contextmanager
+def profile_cpu_map(cpu_map: dict | None):
+    token = PROFILE_CPU_MAP.set(cpu_map)
+    try:
+        yield
+    finally:
+        PROFILE_CPU_MAP.reset(token)
+
+
 
 @dataclasses.dataclass
 class Placement:
@@ -313,8 +409,15 @@ def plan(n_workers: int | None = None, worker_gpus: str | list[int] | None = Non
         Either way the CPUs are limited to those this process may use. None: unchanged.
     """
     environ = os.environ if environ is None else environ
-    allowed = sorted(set(allowed_cpus() if allowed is None else allowed))
-    online = online_cpus(sysfs) if online is None else online
+    worker_gpus = _positions(worker_gpus)
+    if worker_cpu_affinity is not None and not isinstance(worker_cpu_affinity, str):
+        worker_cpu_affinity = list(worker_cpu_affinity)
+    if worker_gpus is None and worker_cpu_affinity == "gpu_socket":
+        raise ValueError("worker_cpu_affinity='gpu_socket' needs worker_gpus")
+    if worker_cpu_affinity is not None:
+        allowed = sorted(set(allowed_cpus() if allowed is None else allowed))
+        online = online_cpus(sysfs) if online is None else online
+    cpu_map = PROFILE_CPU_MAP.get() if cpu_map is None else cpu_map
     chosen: list[Gpu | None]
     if worker_gpus is None:
         if worker_cpu_affinity == "gpu_socket":
@@ -334,8 +437,7 @@ def plan(n_workers: int | None = None, worker_gpus: str | list[int] | None = Non
                 raise ValueError(f"worker_gpus='all' gives one worker per GPU ({len(visible)}), not {n_workers}: pass a "
                                  "list of GPU positions instead (repeats share a GPU)")
             chosen = list(visible)
-        elif isinstance(worker_gpus, list) and worker_gpus and all(isinstance(i, int) and not isinstance(i, bool)
-                                                                   for i in worker_gpus):
+        elif isinstance(worker_gpus, list) and worker_gpus:
             bad = [i for i in worker_gpus if not 0 <= i < len(visible)]
             if bad:
                 raise ValueError(f"worker_gpus {bad}: this process sees {len(visible)} GPUs (positions 0-{len(visible) - 1})")
@@ -427,6 +529,13 @@ class PlacedCluster(distributed.LocalCluster):
         spec["options"]["env"] = {**(spec["options"].get("env") or {}), **self._worker_envs[free[0]]}
         return {free[0]: spec}
 
+    def start_planned(self) -> None:
+        """Start every planned worker and wait for them, so that a worker that cannot start raises here (``scale``
+        only queues the start, and its errors would stay in a background task)."""
+        for _ in range(len(self._worker_envs) - len(self.worker_spec)):
+            self.worker_spec.update(self.new_worker_spec())
+        self.sync(self._correct_state)
+
 
 # ------------------------------------------------------------------ in the worker
 
@@ -482,11 +591,12 @@ def cuda_pci_bus_ids() -> list[str] | None:
 
 def worker_report(env_names: Iterable[str] = (), dask_worker=None) -> dict[str, Any]:
     """What this worker runs with: pid, host, worker name, the GPUs CUDA shows it (only when it was given a GPU, so a
-    CPU worker never initializes CUDA), the CPU list of every thread, and its placement variables. Run it with
-    ``client.run``, which passes the worker as ``dask_worker``."""
+    CPU worker never initializes CUDA), the CPU list of every thread (only when it was given a CPU set, on Linux), and
+    its placement variables. Run it with ``client.run``, which passes the worker as ``dask_worker``."""
     name = getattr(dask_worker, "name", None)
     names = list(REPORTED_ENV) + [n for n in env_names if n not in REPORTED_ENV]
-    report = {"pid": os.getpid(), "host": socket.gethostname(), "name": name, "threads": thread_cpus(),
+    pinned = os.environ.get(WORKER_CPUS) and os.path.isdir("/proc/self/task")
+    report = {"pid": os.getpid(), "host": socket.gethostname(), "name": name, "threads": thread_cpus() if pinned else {},
               "env": {n: os.environ[n] for n in names if n in os.environ},
               "planned_gpu_uuid": os.environ.get(WORKER_GPU_UUID), "planned_gpu_bus": os.environ.get(WORKER_GPU_BUS)}
     if os.environ.get(WORKER_GPU_BUS):
@@ -505,7 +615,8 @@ def problems(report: dict[str, Any]) -> list[str]:
         if seen is None:
             found.append(f"{who}: CUDA cannot be initialized (no NVIDIA driver?), so its GPU cannot be checked")
         elif [pci_key(b) for b in seen] != [pci_key(bus)]:
-            found.append(f"{who}: CUDA shows {seen or 'no GPU'}, not only its GPU {bus}")
+            found.append(f"{who}: CUDA shows {seen or 'no GPU'}, not only its GPU {bus} (was CUDA initialized at "
+                         "import time, e.g. at a script's top level outside `if __name__ == '__main__':`?)")
     planned = report.get("env", {}).get(WORKER_CPUS)
     if planned:
         cpus = set(parse_cpulist(planned))

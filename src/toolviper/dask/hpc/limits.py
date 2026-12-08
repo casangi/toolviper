@@ -24,22 +24,22 @@ _QLIMITS_COLUMNS = {"minnode": "min_nodes", "maxnode": "max_nodes", "maxwall": "
 
 
 def slurm_seconds(text: str | None) -> float | None:
-    """Seconds of a Slurm time ("2-00:00:00", "48:00:00", "30:00", "45"); None for UNLIMITED, INVALID or empty."""
+    """Seconds of a Slurm time, in Slurm's forms: "minutes", "minutes:seconds", "hours:minutes:seconds", and with
+    days "days-hours", "days-hours:minutes", "days-hours:minutes:seconds". None for UNLIMITED, INVALID or empty."""
     text = (text or "").strip()
     if not text or text.upper() in ("UNLIMITED", "INFINITE", "INVALID", "NONE", "N/A"):
         return None
-    days = 0
-    if "-" in text:
+    if "-" in text:  # after the days come hours, not minutes
         day_text, text = text.split("-", 1)
-        days = int(day_text)
+        parts = [int(p) for p in text.split(":")] + [0, 0]
+        hours, minutes, seconds = parts[:3]
+        return float(int(day_text) * 86400 + hours * 3600 + minutes * 60 + seconds)
     parts = [int(p) for p in text.split(":")]
     if len(parts) == 1:  # minutes
-        seconds = parts[0] * 60
-    elif len(parts) == 2:  # minutes:seconds
-        seconds = parts[0] * 60 + parts[1]
-    else:  # hours:minutes:seconds
-        seconds = parts[0] * 3600 + parts[1] * 60 + parts[2]
-    return float(days * 86400 + seconds)
+        return float(parts[0] * 60)
+    if len(parts) == 2:  # minutes:seconds
+        return float(parts[0] * 60 + parts[1])
+    return float(parts[0] * 3600 + parts[1] * 60 + parts[2])  # hours:minutes:seconds
 
 
 def format_seconds(seconds: float | None) -> str:

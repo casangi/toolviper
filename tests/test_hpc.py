@@ -6,6 +6,7 @@ import ast
 import json
 import os
 import pathlib
+import shlex
 import signal
 import stat
 import subprocess
@@ -34,6 +35,9 @@ SCONTROL = ("PartitionName=gpu-dev AllowGroups=ALL AllowAccounts=ALL AllowQos=AL
             "MaxNodes=8 MaxTime=02:00:00 MinNodes=1 Nodes=c[001-008] State=UP TotalNodes=8\n"
             "PartitionName=gpu QoS=N/A MaxNodes=64 MaxTime=2-00:00:00 MinNodes=1 State=UP\n")
 SACCTMGR = "gpu-dev|1|3|node=8\nnormal|||\n"
+#: the loopback interface's name ('lo' on Linux, 'lo0' on macOS)
+LOOPBACK = next((name for name, addresses in __import__("psutil").net_if_addrs().items()
+                 if any(a.address == "127.0.0.1" for a in addresses)), "lo")
 BANNER = "-" * 60 + "\nWelcome to the Horizon Supercomputer\n" + "-" * 60 + "\nNo reservation for this job\n"
 
 
@@ -73,6 +77,9 @@ def test_slurm_times():
     assert limits.slurm_seconds("2-00:00:00") == 172800
     assert limits.slurm_seconds("48:00:00") == 172800 and limits.slurm_seconds("02:00:00") == 7200
     assert limits.slurm_seconds("30:00") == 1800 and limits.slurm_seconds("45") == 2700
+    # after the days come hours (Slurm's days-hours[:minutes[:seconds]])
+    assert limits.slurm_seconds("0-03") == 10800 and limits.slurm_seconds("1-12") == 129600
+    assert limits.slurm_seconds("1-12:30") == 131400 and limits.slurm_seconds("2-1:2:3") == 2 * 86400 + 3723
     assert limits.slurm_seconds("UNLIMITED") is None and limits.slurm_seconds("") is None
     assert limits.format_seconds(172800) == "2-00:00:00" and limits.format_seconds(5400) == "01:30:00"
 
@@ -193,6 +200,20 @@ def test_the_wait_survives_an_overloaded_controller():
                         "sacct": [(0, "FAILED\n", "")]})
     assert slurm.wait_for_job("8", poll_interval=0, run=purged, sleep=lambda s: None) == "FAILED"
     assert len([c for c in purged.calls if c[0] == "squeue"]) == 3
+    # a purged job whose end never reached the accounting database (sacct says RUNNING forever) still ends the wait
+    runaway = FakeSlurm({"squeue": [(1, "", "slurm_load_jobs error: Invalid job id specified")],
+                         "sacct": [(0, "RUNNING\n", "")]})
+    assert slurm.wait_for_job("9", poll_interval=0, run=runaway, sleep=lambda s: None) == "UNKNOWN"
+    assert len([c for c in runaway.calls if c[0] == "squeue"]) == 3
+    # accounting that lags behind the controller: the final state is read once it arrives
+    lagging = FakeSlurm({"squeue": [(1, "", "slurm_load_jobs error: Invalid job id specified")],
+                         "sacct": [(0, "RUNNING\n", "")] * 4 + [(0, "COMPLETED\n", "")]})
+    assert slurm.wait_for_job("10", poll_interval=0, run=lagging, sleep=lambda s: None) == "COMPLETED"
+
+
+def test_sacct_states_are_read_whole():
+    run = FakeSlurm({"sacct": [(0, "CANCELLED by 1234\n", "")]})
+    assert slurm.sacct_state("5", run) == "CANCELLED" and "-P" in run.calls[0]
 
 
 def test_signals_cancel_a_login_hosted_job(monkeypatch):
@@ -203,6 +224,22 @@ def test_signals_cancel_a_login_hosted_job(monkeypatch):
     with pytest.raises(SystemExit):
         guard._handle(signal.SIGTERM, None)
     assert cancelled == ["99", "cleanup"] and signal.getsignal(signal.SIGTERM) is before
+
+
+def test_an_ignored_hangup_stays_ignored_and_earlier_handlers_still_run(monkeypatch):
+    monkeypatch.setattr(slurm, "cancel", lambda job_id, run=None: None)
+    calls = []
+    old_hup = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # nohup
+    old_term = signal.signal(signal.SIGTERM, lambda signum, frame: calls.append("user"))
+    try:
+        guard = slurm.CancelOnSignal("1").install()
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+        with pytest.raises(SystemExit):
+            guard._handle(signal.SIGTERM, None)
+        assert calls == ["user"]
+    finally:
+        signal.signal(signal.SIGHUP, old_hup)
+        signal.signal(signal.SIGTERM, old_term)
 
 
 # ------------------------------------------------------------------ interfaces and node workers
@@ -230,6 +267,10 @@ def test_node_worker_arguments_names_and_environment():
                                    "--nworkers", "4", "--memory-limit", "200GB", "--numeric-threads", "36",
                                    "--env", "A=1", "--viper-local-dir", "/tmp/viper", "--nanny"])
     assert node_worker.worker_names(args, 4, 1) == [f"SLURMCluster-3-{j}" for j in (4, 5, 6, 7)]
+    args.job_workers = 1  # a job with one worker: dask-jobqueue names it like the job
+    assert node_worker.worker_names(args, 1, 0) == ["SLURMCluster-3"]
+    args.job_workers = None  # not told: one worker per node of a multi-node job keeps its index
+    assert node_worker.worker_names(args, 1, 1) == ["SLURMCluster-3-1"]
     args.names = "node"
     assert node_worker.worker_names(args, 2, 3) == ["SLURMCluster-3-3-0", "SLURMCluster-3-3-1"]
     env = node_worker.worker_envs(args, [placement.Placement(0, None, [0, 1])])[0]
@@ -267,7 +308,8 @@ def test_dedicated_dry_run(login_node):
     assert f"export {tacc.ROLE}=driver" in wrapper and "toolviper.dask.hpc.node_worker" in wrapper
     per_worker = dask.utils.format_bytes(dask.utils.parse_bytes("860GB") // 4).replace(" ", "")  # 90 % of 956 GB
     for option in ("--gpus all", "--cpu-affinity gpu_socket", "--nworkers 4", "--numeric-threads 36",
-                   "--node-offset 1", "--tls-ca-file", f"--memory-limit {per_worker}"):
+                   "--node-offset 1", "--tls-ca-file", f"--memory-limit {per_worker}",
+                   "--scheduler-file-timeout 7200"):
         assert option in wrapper, option
     assert _mode(out["run_dir"]) == 0o700 and _mode(os.path.join(out["run_dir"], "tls", "key.pem")) == 0o600
     assert "max_nodes: 64" in out["limits"]
@@ -316,6 +358,7 @@ def test_inside_a_one_node_job_it_is_a_local_cluster(login_node, monkeypatch):
         client.shutdown()
 
 
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="CPU placement needs Linux")
 def test_a_driver_and_a_node_worker_over_tls(login_node, monkeypatch, tmp_path):
     """Node 0's driver and one worker node, both on this machine: the worker waits for the scheduler file, connects
     over TLS with the run's certificate, names its workers <name>-<node>-<i> and pins them to their CPUs."""
@@ -329,7 +372,7 @@ def test_a_driver_and_a_node_worker_over_tls(login_node, monkeypatch, tmp_path):
                              "worker_gpus": None, "dask_local_dir": str(tmp_path / "dask"), "log_dir": login_node,
                              "security": True, "death_timeout": 60, "worker_start_timeout": 60, "poll_interval": 1,
                              "check_queue_limits": "off", "dry_run": False, "xalt_libcrypto_fix": False,
-                             "worker_interface": "lo"})
+                             "worker_interface": LOOPBACK})
     run_dir = tacc.new_run_dir(settings, "test")
     tls = tacc.write_tls(run_dir)
     command = tacc.node_worker_command(settings, scheduler_file=os.path.join(run_dir, "scheduler-0.json"), name="tacc0",
@@ -341,7 +384,7 @@ def test_a_driver_and_a_node_worker_over_tls(login_node, monkeypatch, tmp_path):
     try:
         client = tacc.tacc_client(1, "skx", "00:30:00", system="stampede3", workers_per_node=2, memory_per_node="2GB",
                                   worker_gpus=None, worker_cpu_affinity=[str(cpus[0]), str(cpus[1])],
-                                  scheduler_interface="lo", worker_interface="lo", log_dir=login_node,
+                                  scheduler_interface=LOOPBACK, worker_interface=LOOPBACK, log_dir=login_node,
                                   worker_start_timeout=60, dask_local_dir=str(tmp_path / "dask"))
         try:
             assert client.scheduler.address.startswith("tls://")
@@ -391,3 +434,241 @@ def test_importing_dask_jobqueue_keeps_the_sigint_handler():
             "assert signal.getsignal(signal.SIGINT) is before, signal.getsignal(signal.SIGINT)")
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr[-800:]
+
+
+
+# ------------------------------------------------------------------ after the review
+
+
+def _worker_line(script: str) -> list[str]:
+    """The node_worker options of a job script's worker line, split as bash splits it."""
+    line = next(line for line in script.splitlines() if "toolviper.dask.hpc.node_worker" in line)
+    words = shlex.split(line)
+    return words[words.index("toolviper.dask.hpc.node_worker") + 1:]
+
+
+def test_per_node_worker_lines_survive_the_shell(login_node):
+    """dask-jobqueue joins the worker arguments without quoting: the CPU map, the CPU lists and --env values with
+    spaces must reach node_worker as they were given."""
+    out = tacc.tacc_client(4, "gpu", "01:00:00", system="horizon", jobs="per_node", nodes_per_job=2, log_dir=login_node,
+                           dry_run=True, check_queue_limits="off", worker_env={"NOTE": "two words; and $HOME"})
+    args = node_worker.parse_args(_worker_line(out["scripts"]["per job"]))
+    assert json.loads(args.cpu_map) == {"0": "0-71", "1": "0-71", "2": "72-143", "3": "72-143"}
+    assert (args.gpus, args.cpu_affinity, args.names, args.job_workers, args.nworkers) == (
+        "all", "gpu_socket", "jobqueue", 8, 4)
+    assert "NOTE=two words; and $HOME" in args.env
+    explicit = tacc.tacc_client(2, "skx", "01:00:00", system="stampede3", jobs="per_node", log_dir=login_node,
+                                dry_run=True, check_queue_limits="off", security=False, workers_per_node=2,
+                                worker_cpu_affinity=["0-23", "24-47"])
+    args = node_worker.parse_args(_worker_line(explicit["scripts"]["per job"]))
+    assert args.cpu_affinity == "0-23;24-47" and args.job_workers == 2
+
+
+def test_settings_that_cannot_hold_fail_before_anything_is_made(login_node):
+    for kwargs, message in (({"workers_per_node": 8}, "one worker per GPU"),
+                            ({"worker_gpus": [0, 4]}, "positions 0-3"),
+                            ({"worker_cpu_affinity": ["0-35"] * 3, "worker_gpus": [0, 1]}, "3 CPU sets for 2 workers"),
+                            ({"worker_env": {"OMP_PLACES": "cores"}}, "OMP_PLACES"),
+                            ({"jobs": "per_node", "nodes_per_job": 2}, "not a multiple")):
+        args = {"system": "horizon", "log_dir": login_node, "dry_run": True, "check_queue_limits": "off", **kwargs}
+        nodes = 5 if kwargs.get("jobs") == "per_node" else 2
+        with pytest.raises(ValueError, match=message):
+            tacc.tacc_client(nodes, "gpu", "01:00:00", **args)
+    assert not os.path.exists(login_node)  # no run folder was made
+    out = tacc.tacc_client(2, "gpu", "01:00:00", system="horizon", worker_gpus=None, log_dir=login_node, dry_run=True,
+                           check_queue_limits="off", security=False)
+    wrapper = pathlib.Path(out["run_dir"], "node-0.sh").read_text()
+    assert "--gpus none" in wrapper and "--cpu-affinity none" in wrapper  # no GPUs: nothing to pin to
+
+
+def test_numeric_threads_default_to_the_smallest_cpu_share(login_node):
+    """Lonestar6's A100 nodes: GPU 0 alone on socket 0, GPUs 1 and 2 on socket 1. One value for every worker (it is
+    set before the worker processes start): the smallest share, so no worker oversubscribes its cores."""
+    out = tacc.tacc_client(1, "gpu-a100", "01:00:00", system="lonestar6", log_dir=login_node, dry_run=True,
+                           check_queue_limits="off", security=False)
+    wrapper = pathlib.Path(out["run_dir"], "node-0.sh").read_text()
+    assert "--numeric-threads 32" in wrapper and "--nworkers 3" in wrapper
+
+
+def test_tls_needs_cryptography_and_says_so_before_anything_is_made(login_node, monkeypatch):
+    monkeypatch.setitem(sys.modules, "cryptography", None)
+    with pytest.raises(RuntimeError, match="cryptography"):
+        tacc.tacc_client(2, "gpu", "01:00:00", system="horizon", log_dir=login_node, dry_run=True,
+                         check_queue_limits="off")
+    assert not os.path.exists(login_node)
+
+
+def test_the_driver_never_falls_back_to_an_open_scheduler(login_node, monkeypatch, tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    monkeypatch.setenv(tacc.ROLE, "driver")
+    monkeypatch.setenv(tacc.RUN_DIR, str(run_dir))
+    with pytest.raises(RuntimeError, match="certificate is missing"):
+        tacc.tacc_client(1, "skx", "00:30:00", system="stampede3", scheduler_interface=LOOPBACK, log_dir=login_node)
+
+
+def test_only_a_script_can_be_run_again_on_node_0(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-c", "pass"])
+    monkeypatch.setattr(sys, "argv", ["-c"])
+    with pytest.raises(ValueError, match="must be a script"):
+        tacc._driver_command()
+    monkeypatch.setattr(sys, "orig_argv", [sys.executable, "run.py"])
+    monkeypatch.setattr(sys, "argv", ["run.py"])
+    monkeypatch.setattr(sys, "ps1", ">>> ", raising=False)  # a REPL
+    with pytest.raises(ValueError, match="must be a script"):
+        tacc._driver_command()
+    monkeypatch.delattr(sys, "ps1")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="cannot find the script"):
+        tacc._driver_command()
+    (tmp_path / "run.py").write_text("")
+    assert tacc._driver_command() == [sys.executable, "run.py"]
+
+
+def test_a_rejected_chain_names_the_jobs_already_queued(login_node, monkeypatch):
+    replies = iter(["100", RuntimeError("sbatch rejected the job (exit 1): QOSMaxSubmitJobPerUserLimit")])
+
+    def fake_submit(path, extra=(), run=None):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(slurm, "require_slurm", lambda: None)
+    monkeypatch.setattr(slurm, "submit", fake_submit)
+    submitted = []
+    plain = fake_submit
+
+    def recording_submit(path, extra=(), run=None):
+        submitted.append(list(extra))
+        return plain(path, extra, run)
+
+    monkeypatch.setattr(slurm, "submit", recording_submit)
+    with pytest.raises(RuntimeError, match="scancel 100") as error:
+        tacc.submit_dedicated([1, 2], 1, "skx", "00:30:00", system="stampede3", log_dir=login_node,
+                              check_queue_limits="off", security=False)
+    assert "QOSMaxSubmitJobPerUserLimit" in str(error.value)
+    assert submitted == [[], ["--dependency=afterany:100"]]  # each job after the previous one
+    # wait=True: the exit code is the chain's outcome
+    ids = iter(["200", "201"])
+    monkeypatch.setattr(slurm, "submit", lambda path, extra=(), run=None: next(ids))
+    states = iter(["COMPLETED", "FAILED"])
+    monkeypatch.setattr(slurm, "wait_for_job", lambda job, poll=None, *a, **k: next(states))
+    with pytest.raises(SystemExit) as code:
+        tacc.submit_dedicated([1, 2], 1, "skx", "00:30:00", system="stampede3", log_dir=login_node,
+                              check_queue_limits="off", security=False, wait=True)
+    assert code.value.code == 1
+
+
+def test_a_login_run_that_fails_cancels_its_job_and_closes_everything(login_node, monkeypatch):
+    cancelled = []
+    monkeypatch.setattr(slurm, "require_slurm", lambda: None)
+    monkeypatch.setattr(slurm, "submit", lambda path, extra=(), run=None: "42")
+    monkeypatch.setattr(slurm, "cancel", lambda job_id, run=None: cancelled.append(job_id))
+
+    def no_workers(client, settings):
+        raise RuntimeError("0 of 1 workers started")
+
+    monkeypatch.setattr(tacc, "_wait_and_check", no_workers)
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(RuntimeError, match="0 of 1"):
+        tacc.tacc_client(1, "skx", "00:30:00", system="stampede3", scheduler="login", allow_login_node=True,
+                         scheduler_interface=LOOPBACK, security=False, check_queue_limits="off", log_dir=login_node)
+    assert cancelled == ["42"] and signal.getsignal(signal.SIGTERM) is before
+    import distributed
+
+    with pytest.raises(ValueError):
+        distributed.Client.current()  # no client left behind
+
+
+def test_adapting_retires_whole_jobs_and_spares_young_ones(login_node):
+    assert tacc.job_name("TaccSLURMCluster-3-7", grouped=True) == "TaccSLURMCluster-3"
+    assert tacc.job_name("TaccSLURMCluster-3", grouped=False) == "TaccSLURMCluster-3"
+    cluster_class = tacc.tacc_slurm_cluster_class()
+    cluster = cluster_class(processes=4, cores=4, memory="4GB", queue="gpu", walltime="00:30:00",
+                            python=sys.executable, worker_command="toolviper.dask.hpc.node_worker",
+                            job_directives_skip=["--mem", "-n 1"], scheduler_options={"dashboard_address": None},
+                            minimum_billed_s=900)
+    try:
+        adaptive = cluster.adapt(minimum_jobs=0, maximum_jobs=2)
+        assert type(adaptive).__name__ == "TaccAdaptive" and adaptive._grouped
+        assert adaptive.worker_key.func is tacc.job_key and adaptive._minimum_billed_s == 900
+        adaptive.stop()
+    finally:
+        cluster.close()
+
+
+
+def test_job_ages_for_the_billing_guard():
+    """Jobs are aged from when their workers first appear, on every adapt cycle (not first at a scale-down), and only
+    jobs younger than the billed minimum keep their workers."""
+    seen = {}
+    tacc.note_jobs(seen, ["J-1-0", "J-1-1", "J-2-0"], grouped=True, now=0.0)
+    tacc.note_jobs(seen, ["J-1-0", "J-2-0", "J-3-0"], grouped=True, now=800.0)
+    assert seen == {"J-1": 0.0, "J-2": 0.0, "J-3": 800.0}
+    kept, closing = tacc.spare_young(["J-1-0", "J-1-1", "J-3-0"], seen, grouped=True, now=1000.0, minimum_billed_s=900)
+    assert kept == ["J-3-0"] and closing == ["J-1-0", "J-1-1"]
+    tacc.note_jobs(seen, ["J-3-0"], grouped=True, now=1000.0)
+    assert seen == {"J-3": 800.0}  # jobs that are gone are forgotten
+    single = {}
+    tacc.note_jobs(single, ["J-7"], grouped=False, now=5.0)
+    assert single == {"J-7": 5.0}
+
+
+def test_a_per_node_dry_run_leaves_the_dask_config_alone(login_node):
+    import dask
+
+    before = dask.config.get("distributed.scheduler.worker-ttl", default=None)
+    tacc.tacc_client(2, "gpu", "01:00:00", system="horizon", jobs="per_node", log_dir=login_node, dry_run=True,
+                     check_queue_limits="off", security=False)
+    assert dask.config.get("distributed.scheduler.worker-ttl", default=None) == before
+
+
+def test_preloads_are_merged_with_the_configured_ones():
+    assert tacc.merged_preloads([], {"distributed.worker.preload": "a"}) == {}
+    assert tacc.merged_preloads(["b"], {"distributed.worker.preload": "a"}) == {"distributed.worker.preload": ["a", "b"]}
+    out = tacc.merged_preloads(["b"], {"distributed.worker.preload": ["a"],
+                                       "distributed.worker.preload-argv": [["--x"]]})
+    assert out == {"distributed.worker.preload": ["a", "b"], "distributed.worker.preload-argv": [["--x"], []]}
+
+
+def test_without_a_dashboard_the_scheduler_serves_only_its_health_check(tmp_path):
+    import urllib.error
+    import urllib.request
+
+    settings = tacc.resolve({**{name: None for name in tacc._ARGUMENTS}, "number_of_nodes": 1, "queue": "skx",
+                             "walltime": "00:30:00", "system": "stampede3", "jobs": "single",
+                             "scheduler": "dedicated_node", "nodes_per_job": 1, "dask_local_dir": str(tmp_path),
+                             "log_dir": str(tmp_path / "runs"), "security": False, "death_timeout": 60,
+                             "worker_start_timeout": 60, "poll_interval": 1, "check_queue_limits": "off",
+                             "dry_run": False, "xalt_libcrypto_fix": False})
+    cluster = tacc._scheduler_cluster(settings, LOOPBACK, None, str(tmp_path / "s.json"), "127.0.0.1:0", dashboard=False)
+    try:
+        port = cluster.scheduler.http_server.port
+        assert urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=10).status == 200
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/info/main/workers.html", timeout=10)
+        assert missing.value.code == 404
+    finally:
+        cluster.close()
+
+
+def test_the_sd_client_keeps_the_sigint_handler_too():
+    code = ("import signal; before = signal.getsignal(signal.SIGINT); import toolviper.dask.sd.client as c; "
+            "c.load_libraries('slurm', 'dask_jobqueue'); "
+            "assert signal.getsignal(signal.SIGINT) is before, signal.getsignal(signal.SIGINT)")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-800:]
+
+
+def test_shutdown_callbacks_run_once():
+    import distributed
+
+    from toolviper.dask.menrva import MenrvaClient
+
+    cluster = distributed.LocalCluster(n_workers=0, dashboard_address=None)
+    client = MenrvaClient(cluster, connect_by_address=True)
+    calls = []
+    client.on_shutdown.append(lambda: calls.append("cleanup"))
+    client.shutdown()
+    assert calls == ["cleanup"] and client.on_shutdown == []

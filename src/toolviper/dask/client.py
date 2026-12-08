@@ -276,8 +276,9 @@ def local_client(
         worker i the GPU at position ``worker_gpus[i]`` among those GPUs; a position
         may repeat, so that workers share a GPU. Each worker starts with
         ``CUDA_VISIBLE_DEVICES`` set to its GPU's UUID and
-        ``CUDA_DEVICE_ORDER=PCI_BUS_ID``. Needs ``nvidia-smi``. Defaults to None:
-        every worker sees every GPU.
+        ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` (CUDA must not be initialized at a
+        script's top level: keep it under ``if __name__ == "__main__":``). Needs
+        ``nvidia-smi``. Defaults to None: every worker sees every GPU.
     worker_cpu_affinity : str or list, optional
         Pins each worker, every one of its threads, to a CPU set before it runs a
         task. ``"gpu_socket"`` (with ``worker_gpus``): an equal share of whole
@@ -286,8 +287,11 @@ def local_client(
         ``"0-35"``, or a list of CPU numbers. The CPUs are limited to those this
         process may use. Linux only. Defaults to None: unchanged.
     worker_env : dict, optional
-        Environment variables of every worker process. They take precedence over
-        inherited variables and over ``worker_numeric_threads``. Defaults to None.
+        Environment variables of every worker process, set before its Worker and
+        tasks start and over inherited variables. Variables a library reads when
+        it loads (OMP_NUM_THREADS, MKL_NUM_THREADS, OPENBLAS_NUM_THREADS,
+        NUMEXPR_NUM_THREADS, MALLOC_*) are also set before the processes start,
+        so they take effect, over ``worker_numeric_threads``. Defaults to None.
 
     Returns
     -------
@@ -452,55 +456,66 @@ def _plan_placements(cores, worker_gpus, worker_cpu_affinity, worker_env, asynch
             "a Dask client is already running: close it before asking for worker_gpus, "
             "worker_cpu_affinity or worker_env (its workers were started without them)"
         )
-    env = {str(k): str(v) for k, v in (worker_env or {}).items()}
-    internal = [k for k in env if k.startswith("TOOLVIPER_WORKER_")]
-    if internal:
-        raise ValueError(f"worker_env must not set {internal}: they carry the placement")
-    if worker_gpus is not None:
-        cuda = [k for k in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER") if k in env]
-        if cuda:
-            raise ValueError(f"worker_env sets {cuda}, which worker_gpus sets for each worker")
-    if worker_cpu_affinity is not None:
-        openmp = [
-            k
-            for k in placement.OPENMP_PLACEMENT
-            if env.get(k, os.environ.get(k)) not in (None, "")
-        ]
-        if openmp:
-            raise ValueError(
-                f"{openmp} place OpenMP threads themselves, which worker_cpu_affinity "
-                "already does: unset them (or give worker_env empty values for them)"
-            )
+    placement.check_worker_env(worker_env, worker_gpus, worker_cpu_affinity)
     if worker_gpus is None and worker_cpu_affinity is None:
         count = cores or multiprocessing.cpu_count()
         return [placement.Placement(i, None, None) for i in range(count)]
     return placement.plan(cores, worker_gpus, worker_cpu_affinity)
 
 
+#: How long local_client waits for its placed workers after they started (they start before this wait)
+_PLACED_WORKER_TIMEOUT_S = 600
+
+
 def _placed_client(
     placements, worker_env, memory_limit, dashboard_address, local_cache, worker_log_params, plugin_path
 ):
-    """local_client's cluster of placed workers: start, wait for every worker, check each one."""
+    """local_client's cluster of placed workers: start every worker (an error raises here), wait for them, and
+    check each one. Variables a library reads when it loads (placement.LOAD_TIME_ENV, MALLOC_*) also go into the
+    environment before the worker processes start, where they take effect."""
     env = {str(k): str(v) for k, v in (worker_env or {}).items()}
-    cluster = placement.PlacedCluster(
-        worker_envs=[{**p.env(), **env} for p in placements],
-        threads_per_worker=1,
-        processes=True,
-        memory_limit=memory_limit,
-        dashboard_address=dashboard_address,
-    )
+    load_time, remove = placement.start_environment(env)
+    pre_spawn = {f"distributed.nanny.pre-spawn-environ.{k}": v for k, v in load_time.items()}
+    # A Nanny spawns its worker from this process's environment and takes its pre-spawn variables from it before its
+    # Dask config (distributed's _get_env_variables), so an inherited value (TACC presets OMP_NUM_THREADS=1) would
+    # win: set (or, for OpenMP placement variables given empty, remove) them here while the workers start, and put
+    # the environment back after.
+    saved = {k: os.environ.get(k) for k in [*load_time, *remove]}
+    cluster = None
     client = None
     try:
-        cluster.scale(len(placements))
+        os.environ.update(load_time)
+        for k in remove:
+            os.environ.pop(k, None)
+        try:
+            with dask.config.set(pre_spawn):
+                cluster = placement.PlacedCluster(
+                    worker_envs=[{**p.env(), **env} for p in placements],
+                    threads_per_worker=1,
+                    processes=True,
+                    memory_limit=memory_limit,
+                    dashboard_address=dashboard_address,
+                )
+                cluster.start_planned()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
         client = toolviper.dask.menrva.MenrvaClient(cluster)
         client.get_versions(check=True)
-        # The check needs every worker, whatever wait_for_workers says.
-        client.wait_for_workers(n_workers=len(placements))
+        client.wait_for_workers(n_workers=len(placements), timeout=_PLACED_WORKER_TIMEOUT_S)
         client.worker_placement = placement.check_workers(client, placements, env)
-    except BaseException:
+    except BaseException as e:
         if client is not None:
             client.close()
-        cluster.close()
+        if cluster is not None:
+            cluster.close()
+        from distributed.exceptions import WorkerStartTimeoutError
+
+        if isinstance(e, WorkerStartTimeoutError):
+            raise RuntimeError(f"the placed workers did not all start: {e}") from e
         raise
     for report in client.worker_placement.values():
         planned = report["placement"] or {}

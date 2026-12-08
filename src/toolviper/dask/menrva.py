@@ -32,6 +32,8 @@ class MenrvaClient(distributed.Client):
         ``dask worker`` processes and ``Client(cluster).wait_for_workers``). The TACC clusters
         (toolviper.dask.hpc) therefore connect by address."""
         self._owned_cluster = None
+        #: callables run once by shutdown(), after the scheduler and cluster are closed (e.g. a TACC job's cleanup)
+        self.on_shutdown = []
         if connect_by_address:
             super().__init__(cluster.scheduler_address, security=getattr(cluster, "security", None))
             self._owned_cluster = cluster
@@ -45,12 +47,17 @@ class MenrvaClient(distributed.Client):
         object (its workers follow the scheduler), after this client's connection; terminating the scheduler through
         the client first would leave the cluster's close waiting on a scheduler that is gone."""
         owned = getattr(self, "_owned_cluster", None)
-        if owned is None:
-            return super().shutdown()
         try:
-            self.close()
+            if owned is None:
+                return super().shutdown()
+            try:
+                self.close()
+            finally:
+                owned.close()
         finally:
-            owned.close()
+            callbacks, self.on_shutdown = list(getattr(self, "on_shutdown", [])), []
+            for callback in callbacks:
+                callback()
 
     def _repr_html_(self):
         try:

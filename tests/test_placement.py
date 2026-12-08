@@ -12,6 +12,10 @@ from toolviper.dask import placement
 from toolviper.dask.client import local_client
 from toolviper.dask.placement import Gpu
 
+#: CPU placement and the thread checks need os.sched_getaffinity and /proc (Linux); macOS CI skips those tests
+LINUX = hasattr(os, "sched_getaffinity") and os.path.isdir("/proc/self/task")
+linux_only = pytest.mark.skipif(not LINUX, reason="CPU placement needs Linux (os.sched_getaffinity, /proc)")
+
 # A TACC Horizon Grace-Blackwell node: 144 cores, GPUs 0-1 near cores 0-71, GPUs 2-3 near cores 72-143.
 HORIZON_GPUS = [Gpu(i, f"GPU-{i}aaaaaaa-0000", f"0000000{9 if i < 2 else 1}:0{i + 1}:00.0") for i in range(4)]
 TOPO_DESKTOP = (
@@ -154,6 +158,7 @@ def test_problems_compare_a_report_with_its_placement():
     assert placement.problems(report) == []
     assert "CUDA shows" in placement.problems({**report, "cuda_pci_bus_ids": ["0009:01:00.0", "0009:02:00.0"]})[0]
     assert "cannot be initialized" in placement.problems({**report, "cuda_pci_bus_ids": None})[0]
+    assert "initialized at import time" in placement.problems({**report, "cuda_pci_bus_ids": ["0009:01:00.0", "0009:02:00.0"]})[0]
     assert "threads [2]" in placement.problems({**report, "threads": {1: "0-35", 2: "0-71"}})[0]
 
 
@@ -164,6 +169,7 @@ def _two_cpus():
     return cpus[:2]
 
 
+@linux_only
 def test_local_client_pins_every_worker_thread_and_sets_worker_env():
     first, second = _two_cpus()
     client = local_client(cores=2, memory_limit="1GB", dashboard_address=None,
@@ -200,6 +206,7 @@ def test_local_client_refuses_placements_it_cannot_honour(monkeypatch):
             local_client(cores=1, dashboard_address=None, worker_env={"A": "1"})
 
 
+@linux_only
 def test_the_cluster_cannot_scale_beyond_its_placements():
     first, _ = _two_cpus()
     cluster = placement.PlacedCluster(worker_envs=[{placement.WORKER_CPUS: str(first)}], threads_per_worker=1,
@@ -213,6 +220,7 @@ def test_the_cluster_cannot_scale_beyond_its_placements():
         cluster.close()
 
 
+@linux_only
 @pytest.mark.skipif(os.environ.get("TOOLVIPER_TEST_GPUS") != "1" or not shutil.which("nvidia-smi"),
                     reason="set TOOLVIPER_TEST_GPUS=1 on a node with NVIDIA GPUs")
 def test_each_worker_sees_only_its_gpu():
@@ -226,3 +234,79 @@ def test_each_worker_sees_only_its_gpu():
     for report in reports.values():
         assert [placement.pci_key(b) for b in report["cuda_pci_bus_ids"]] == [placement.pci_key(report["planned_gpu_bus"])]
         assert report["env"]["CUDA_VISIBLE_DEVICES"] == report["planned_gpu_uuid"]
+
+
+def test_inputs_are_normalized_and_cpu_placement_is_linux_only(monkeypatch):
+    np = pytest.importorskip("numpy")
+    gpus = HORIZON_GPUS
+    assert [p.gpu for p in placement.plan(None, (2, 0), None, environ={}, gpus=gpus)] == [gpus[2], gpus[0]]
+    assert len(placement.plan(None, list(np.arange(2)), None, environ={}, gpus=gpus)) == 2
+    with pytest.raises(ValueError, match="integers"):
+        placement.plan(None, [True], None, environ={}, gpus=gpus)
+    explicit = placement.plan(None, None, ("0", "1"), environ={}, allowed=[0, 1])
+    assert [p.cpus for p in explicit] == [[0], [1]]
+    monkeypatch.delattr(placement.os, "sched_getaffinity", raising=False)
+    with pytest.raises(ValueError, match="needs Linux"):
+        placement.plan(None, None, ["0"], environ={})
+    assert len(placement.plan(None, "all", None, environ={}, gpus=gpus)) == 4  # no CPU placement: fine anywhere
+
+
+def test_worker_env_must_not_undo_the_placement():
+    check = placement.check_worker_env
+    assert check({"A": 1}, "all", "gpu_socket", environ={}) == {"A": "1"}
+    with pytest.raises(ValueError, match="carry the placement"):
+        check({"TOOLVIPER_WORKER_CPUS": "0"}, None, None, environ={})
+    with pytest.raises(ValueError, match="worker_gpus sets"):
+        check({"CUDA_DEVICE_ORDER": "FASTEST_FIRST"}, "all", None, environ={})
+    for name in ("OMP_PLACES", "GOMP_CPU_AFFINITY", "KMP_AFFINITY"):
+        with pytest.raises(ValueError, match=name):
+            check({}, None, ["0"], environ={name: "1"})
+        assert check({name: ""}, None, ["0"], environ={name: "1"}) == {name: ""}  # an empty value unsets it
+    for name, value in (("OMP_PROC_BIND", "false"), ("KMP_AFFINITY", "disabled"), ("KMP_AFFINITY", "verbose,none")):
+        assert check({}, None, ["0"], environ={name: value}) == {}  # values that turn binding off are fine
+    assert placement.start_environment({"OMP_NUM_THREADS": "3", "GOMP_CPU_AFFINITY": "", "A": "1"}) == (
+        {"OMP_NUM_THREADS": "3"}, ["GOMP_CPU_AFFINITY"])
+
+
+def test_a_report_without_a_cpu_placement_reads_no_threads(monkeypatch):
+    monkeypatch.delenv(placement.WORKER_CPUS, raising=False)
+    report = placement.worker_report()
+    assert report["threads"] == {} and placement.problems(report) == []
+
+
+def test_a_placed_worker_that_cannot_start_raises():
+    """A worker whose Nanny cannot start (here: a memory limit Dask cannot read) raises at once; queued with
+    scale(), the error stayed in a background task and local_client waited forever."""
+    with pytest.raises(Exception, match="per worker|byte unit"):
+        local_client(cores=1, memory_limit="8GB per worker", dashboard_address=None, worker_env={"A": "1"})
+
+
+@linux_only
+def test_load_time_variables_reach_the_worker_before_it_starts(monkeypatch):
+    """Thread counts and MALLOC_* are read when libraries load, before the Nanny's per-worker environment reaches
+    the worker: they are in the environment the worker process started with (/proc/self/environ), over a value this
+    process had (TACC presets OMP_NUM_THREADS=1), and this process gets its own values back; other worker_env
+    variables arrive later (os.environ only). An OpenMP placement variable given empty is not inherited."""
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "24")
+    monkeypatch.delenv("MALLOC_ARENA_MAX", raising=False)
+    monkeypatch.setenv("GOMP_CPU_AFFINITY", "0-3")
+    client = local_client(cores=1, memory_limit="1GB", dashboard_address=None,
+                          worker_env={"OPENBLAS_NUM_THREADS": "3", "MALLOC_ARENA_MAX": "2", "TOOLVIPER_TEST_LATE": "1",
+                                      "GOMP_CPU_AFFINITY": ""})
+    assert os.environ["OPENBLAS_NUM_THREADS"] == "24" and "MALLOC_ARENA_MAX" not in os.environ
+    assert os.environ["GOMP_CPU_AFFINITY"] == "0-3"
+
+    def at_start():
+        with open("/proc/self/environ", "rb") as f:
+            start = dict(item.split(b"=", 1) for item in f.read().split(b"\0") if b"=" in item)
+        return {k: start.get(k.encode(), b"").decode() for k in ("OPENBLAS_NUM_THREADS", "MALLOC_ARENA_MAX",
+                                                                 "TOOLVIPER_TEST_LATE", "GOMP_CPU_AFFINITY")}, \
+            os.environ["TOOLVIPER_TEST_LATE"]
+
+    try:
+        (started, late), = client.run(at_start).values()
+    finally:
+        client.shutdown()
+    assert started["OPENBLAS_NUM_THREADS"] == "3" and started["MALLOC_ARENA_MAX"] == "2"
+    assert started["TOOLVIPER_TEST_LATE"] == "" and late == "1"
+    assert started["GOMP_CPU_AFFINITY"] == ""
