@@ -24,38 +24,17 @@ class MenrvaClient(distributed.Client):
     plugin management and more extended features.
     """
 
-    def __init__(self, cluster, connect_by_address: bool = False):
-        """``connect_by_address=True`` connects to the cluster's scheduler by its address (with the cluster's
-        security), as a client of its own, and closes the cluster on ``shutdown``. A client holding the cluster
-        object waits for workers through the cluster's connection to the scheduler; with TLS that connection
-        breaks as soon as workers from other processes register (distributed 2026.8; reproduced with plain
-        ``dask worker`` processes and ``Client(cluster).wait_for_workers``). The TACC clusters
-        (toolviper.dask.hpc) therefore connect by address."""
-        self._owned_cluster = None
+    def __init__(self, cluster):
         #: callables run once by shutdown(), after the scheduler and cluster are closed (e.g. a TACC job's cleanup)
         self.on_shutdown = []
-        if connect_by_address:
-            super().__init__(
-                cluster.scheduler_address, security=getattr(cluster, "security", None)
-            )
-            self._owned_cluster = cluster
-        else:
-            super().__init__(cluster)
+        super().__init__(cluster)
 
         self.n_workers = len(cluster.workers.keys())
 
     def shutdown(self):
-        """Shut down the scheduler and workers. A cluster this client connected to by address is closed by its own
-        object (its workers follow the scheduler), after this client's connection; terminating the scheduler through
-        the client first would leave the cluster's close waiting on a scheduler that is gone."""
-        owned = getattr(self, "_owned_cluster", None)
+        """Shut down the scheduler and workers, then run the on_shutdown callables."""
         try:
-            if owned is None:
-                return super().shutdown()
-            try:
-                self.close()
-            finally:
-                owned.close()
+            return super().shutdown()
         finally:
             callbacks, self.on_shutdown = list(getattr(self, "on_shutdown", [])), []
             for callback in callbacks:

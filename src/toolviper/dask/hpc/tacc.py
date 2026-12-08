@@ -291,7 +291,7 @@ def write_tls(run_dir: str) -> dict[str, str]:
 def tls_security(paths: dict[str, str] | None):
     if not paths:
         return None
-    from distributed.security import Security
+    from toolviper.dask.hpc.tls import Security
 
     return Security(
         tls_ca_file=paths["ca"],
@@ -710,7 +710,7 @@ def _driver(settings: Settings):
     )
     if settings.dashboard_port is not None:
         _log_dashboard(cluster, os.uname().nodename)
-    client = toolviper.dask.menrva.MenrvaClient(cluster, connect_by_address=True)
+    client = toolviper.dask.menrva.MenrvaClient(cluster)
     try:
         _wait_and_check(client, settings)
     except BaseException:
@@ -806,7 +806,7 @@ def _login(settings: Settings):
             f"submitted worker job {job_id} ({settings.number_of_nodes} nodes); logs: {run_dir}",
             flush=True,
         )
-        client = toolviper.dask.menrva.MenrvaClient(cluster, connect_by_address=True)
+        client = toolviper.dask.menrva.MenrvaClient(cluster)
         _wait_and_check(client, settings)
     except BaseException:
         slurm.cancel(job_id)
@@ -1052,7 +1052,7 @@ def _per_node(settings: Settings):
     client = None
     try:
         guard = _signal_guard(None, cluster)  # closing the cluster cancels its jobs
-        client = toolviper.dask.menrva.MenrvaClient(cluster, connect_by_address=True)
+        client = toolviper.dask.menrva.MenrvaClient(cluster)
         # submit now and wait for sbatch: queued through scale(), a rejection would only be logged in the background
         for _ in range(n_jobs):
             cluster.worker_spec.update(cluster.new_worker_spec())

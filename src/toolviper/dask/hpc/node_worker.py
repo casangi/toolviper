@@ -194,7 +194,7 @@ def scheduler_address(args) -> str:
 def security(args):
     if not (args.tls_ca_file or args.tls_cert or args.tls_key):
         return None
-    from distributed.security import Security
+    from toolviper.dask.hpc.tls import Security
 
     return Security(
         tls_ca_file=args.tls_ca_file,
@@ -233,6 +233,19 @@ def worker_envs(args, placements) -> list[dict[str, str]]:
     ]  # the placement last: nothing overrides it
 
 
+async def scheduler_reachable(address: str, security, timeout: float = 5.0) -> bool:
+    """Whether a connection to the scheduler opens (False once it has closed)."""
+    from distributed.comm import connect
+
+    connection_args = security.get_connection_args("worker") if security else {}
+    try:
+        comm = await connect(address, timeout=timeout, **connection_args)
+    except (OSError, TimeoutError):
+        return False
+    await comm.close()
+    return True
+
+
 async def run_nannies(args, address: str, placements, envs, names) -> None:
     from distributed import Nanny
 
@@ -263,8 +276,22 @@ async def run_nannies(args, address: str, placements, envs, names) -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    started = asyncio.gather(*nannies)
-    await started
+    try:
+        await asyncio.gather(*nannies)
+    except Exception:
+        await asyncio.gather(
+            *(n.close(timeout=30) for n in nannies), return_exceptions=True
+        )
+        # A scheduler that closed while a Nanny was still starting ended the run (a short driver script, or one that
+        # stopped early): the node is done, not failed. A Nanny that failed while the scheduler is up is an error.
+        if await scheduler_reachable(address, kwargs["security"]):
+            raise
+        print(
+            f"node_worker: the scheduler {address} closed (or cannot be reached) while this node's workers were "
+            "starting: done",
+            flush=True,
+        )
+        return
     finished = asyncio.ensure_future(asyncio.gather(*(n.finished() for n in nannies)))
     stopped = asyncio.ensure_future(stop.wait())
     await asyncio.wait([finished, stopped], return_when=asyncio.FIRST_COMPLETED)

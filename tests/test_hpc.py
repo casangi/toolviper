@@ -731,6 +731,11 @@ def test_a_driver_and_a_node_worker_over_tls(login_node, monkeypatch, tmp_path):
             client.shutdown()
         code = worker.wait(timeout=60)
         assert code == 0, log.read_text()[-4000:]
+    except BaseException:
+        print(
+            "node_worker's log:\n" + log.read_text()[-8000:]
+        )  # shown with the failure
+        raise
     finally:
         if worker.poll() is None:
             worker.kill()
@@ -894,6 +899,49 @@ def test_numeric_threads_default_to_the_smallest_cpu_share(login_node):
     )
     wrapper = pathlib.Path(out["run_dir"], "node-0.sh").read_text()
     assert "--numeric-threads 32" in wrapper and "--nworkers 3" in wrapper
+
+
+def test_a_failed_tls_write_does_not_break_the_threads_other_connections(tmp_path):
+    """A write to a peer that has gone fails with BrokenPipeError. On Pythons before 3.14.11 that left an error on the
+    thread's OpenSSL queue (python/cpython#158313), and every later would-block read on that thread raised it too, so
+    Tornado closed the thread's healthy connections. The clusters' TLS sockets clear the queue."""
+    import socket
+    import ssl
+
+    security = tacc.tls_security(tacc.write_tls(str(tmp_path)))
+
+    def connection():
+        server, client = socket.socketpair()
+        server = security.get_listen_args("scheduler")["ssl_context"].wrap_socket(
+            server, server_side=True, do_handshake_on_connect=False
+        )
+        client = security.get_connection_args("worker")["ssl_context"].wrap_socket(
+            client, do_handshake_on_connect=False
+        )
+        pending = {server, client}
+        for sock in pending:
+            sock.setblocking(False)
+        while pending:  # both handshakes, in this one thread
+            for sock in list(pending):
+                try:
+                    sock.do_handshake()
+                    pending.discard(sock)
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass
+        return server, client
+
+    healthy, healthy_peer = connection()
+    gone, gone_peer = connection()
+    gone_peer.close()
+    with pytest.raises(BrokenPipeError):
+        for _ in range(100):
+            gone.send(b"x" * 1024)
+    with pytest.raises(
+        ssl.SSLWantReadError
+    ):  # nothing to read yet: not BrokenPipeError
+        healthy.recv(16)
+    healthy_peer.send(b"data")
+    assert healthy.recv(16) == b"data"
 
 
 def test_tls_needs_cryptography_and_says_so_before_anything_is_made(
@@ -1198,7 +1246,7 @@ def test_shutdown_callbacks_run_once():
     from toolviper.dask.menrva import MenrvaClient
 
     cluster = distributed.LocalCluster(n_workers=0, dashboard_address=None)
-    client = MenrvaClient(cluster, connect_by_address=True)
+    client = MenrvaClient(cluster)
     calls = []
     client.on_shutdown.append(lambda: calls.append("cleanup"))
     client.shutdown()
