@@ -374,7 +374,9 @@ def test_slurm_job_script_prologue_unsets_malloc_trim_threshold(monkeypatch, tmp
         captured.update(kwargs)
         raise Submitted
 
-    monkeypatch.setattr(client_module.dask_jobqueue, "SLURMCluster", fake_slurm_cluster)
+    monkeypatch.setattr(
+        client_module, "_dask_jobqueue", lambda: type("jobqueue", (), {"SLURMCluster": staticmethod(fake_slurm_cluster)})
+    )
     # Keep _set_up_dask from pointing the global temporary_directory at tmp_path.
     monkeypatch.setattr(client_module, "_set_up_dask", lambda local_directory: None)
 
@@ -390,10 +392,8 @@ def test_slurm_job_script_prologue_unsets_malloc_trim_threshold(monkeypatch, tmp
             "distributed.comm.timeouts.tcp": "3600s",
         }
     ):
-        # client.param.json has no schema for slurm_cluster_client, so call it
-        # past the parameter.validate decorator.
         with pytest.raises(Submitted):
-            client_module.slurm_cluster_client.__wrapped__(
+            client_module.slurm_cluster_client(
                 workers_per_node=1,
                 cores_per_node=1,
                 memory_per_node="1GB",

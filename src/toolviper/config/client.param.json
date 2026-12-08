@@ -66,5 +66,30 @@
             "type": ["dict"],
             "nullable": true
         }
+    },
+    "distributed_client": {
+        "cluster": {},
+        "dask_local_dir": {"type": ["str"], "nullable": true},
+        "log_params": {"type": ["dict"], "nullable": true},
+        "worker_log_params": {"type": ["dict"], "nullable": true}
+    },
+    "slurm_cluster_client": {
+        "workers_per_node": {"type": ["int"], "min": 1},
+        "cores_per_node": {"type": ["int"], "min": 1},
+        "memory_per_node": {"type": ["str"]},
+        "number_of_nodes": {"type": ["int"], "min": 1},
+        "queue": {"type": ["str"]},
+        "interface": {"type": ["str"]},
+        "python_env_dir": {"type": ["str"]},
+        "dask_local_dir": {"type": ["str"]},
+        "dask_log_dir": {"type": ["str"]},
+        "exclude_nodes": {"type": ["str"]},
+        "dashboard_port": {"type": ["int"], "min": 0},
+        "local_dir": {"type": ["str"], "nullable": true},
+        "autorestrictor": {"type": ["boolean"]},
+        "wait_for_workers": {"type": ["boolean"]},
+        "log_params": {"type": ["dict"], "nullable": true},
+        "worker_log_params": {"type": ["dict"], "nullable": true},
+        "walltime": {"type": ["str"]}
     }
 }

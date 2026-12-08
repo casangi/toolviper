@@ -3,12 +3,12 @@ import multiprocessing
 import os
 import pathlib
 import shlex
+import signal
 from importlib import import_module
 from importlib.util import find_spec
 from typing import Any
 
 import dask
-import dask_jobqueue
 import distributed
 import psutil
 
@@ -130,7 +130,7 @@ def load_libraries(name: str, libs: str | list[str]) -> dict[str, bool]:
 
     def _load_library(_lib):
         if find_spec(_lib) is not None:
-            import_module(_lib)
+            _import_keeping_sigint(_lib)
             return True, f"   {colorize.blue(_lib)} is available"
         return False, f"   {colorize.blue(_lib)} is unavailable"
 
@@ -145,6 +145,21 @@ def load_libraries(name: str, libs: str | list[str]) -> dict[str, bool]:
         logger.info(message)
 
     return {name: all_available}
+
+
+def _import_keeping_sigint(name: str):
+    """Import a module and put back the SIGINT handler it replaced: importing dask_jobqueue installs its own,
+    which changes what Ctrl-C does in every program that imports toolviper."""
+    previous = signal.getsignal(signal.SIGINT)
+    module = import_module(name)
+    if previous is not None and signal.getsignal(signal.SIGINT) is not previous:
+        signal.signal(signal.SIGINT, previous)
+    return module
+
+
+def _dask_jobqueue():
+    """dask_jobqueue, imported only when a SLURM cluster is made."""
+    return _import_keeping_sigint("dask_jobqueue")
 
 
 def print_libraries_availability(spec: dict[str, bool]):
@@ -585,6 +600,7 @@ def slurm_cluster_client(
     wait_for_workers: bool = True,
     log_params: dict[str, Any] | None = None,
     worker_log_params: dict[str, Any] | None = None,
+    walltime: str = "24:00:00",
 ) -> distributed.Client:
     """Create a SLURM cluster and return a client.
 
@@ -622,6 +638,8 @@ def slurm_cluster_client(
         Logger parameters for the client.
     worker_log_params : dict, optional
         Logger parameters for the workers.
+    walltime : str, optional
+        The wall time of each worker job. Defaults to "24:00:00".
 
     Returns
     -------
@@ -700,12 +718,12 @@ def slurm_cluster_client(
     if _keep_glibc_dynamic_mmap_threshold():
         job_script_prologue.append(_NANNY_UNSETS_MALLOC_TRIM_THRESHOLD_PROLOGUE)
 
-    cluster = dask_jobqueue.SLURMCluster(
+    cluster = _dask_jobqueue().SLURMCluster(
         processes=workers_per_node,
         cores=cores_per_node,
         interface=interface,
         memory=memory_per_node,
-        walltime="24:00:00",
+        walltime=walltime,
         queue=queue,
         name="viper",
         python=python_env_dir,

@@ -1,0 +1,349 @@
+{
+    "tacc_client": {
+        "number_of_nodes": {
+            "type": "int",
+            "min": 1
+        },
+        "queue": {
+            "type": "str",
+            "empty": false
+        },
+        "walltime": {
+            "type": "str",
+            "regex": "^(\\d+-)?\\d+(:\\d{1,2}){0,2}$"
+        },
+        "account": {
+            "type": "str",
+            "nullable": true
+        },
+        "system": {
+            "type": "str",
+            "nullable": true,
+            "allowed": [
+                "horizon",
+                "vista",
+                "stampede3",
+                "lonestar6"
+            ]
+        },
+        "workers_per_node": {
+            "type": "int",
+            "nullable": true,
+            "min": 1
+        },
+        "cores_per_node": {
+            "type": "int",
+            "nullable": true,
+            "min": 1
+        },
+        "memory_per_node": {
+            "type": "str",
+            "nullable": true
+        },
+        "worker_numeric_threads": {
+            "type": "int",
+            "nullable": true,
+            "min": 1
+        },
+        "worker_gpus": {
+            "nullable": true,
+            "anyof": [
+                {
+                    "type": "str",
+                    "allowed": [
+                        "all"
+                    ]
+                },
+                {
+                    "type": "list",
+                    "minlength": 1,
+                    "schema": {
+                        "type": "int",
+                        "min": 0
+                    }
+                }
+            ]
+        },
+        "worker_cpu_affinity": {
+            "nullable": true,
+            "anyof": [
+                {
+                    "type": "str",
+                    "allowed": [
+                        "gpu_socket"
+                    ]
+                },
+                {
+                    "type": "list",
+                    "minlength": 1,
+                    "schema": {
+                        "type": [
+                            "str",
+                            "list"
+                        ]
+                    }
+                }
+            ]
+        },
+        "worker_env": {
+            "type": "dict",
+            "nullable": true
+        },
+        "scheduler_interface": {
+            "type": "str",
+            "nullable": true
+        },
+        "worker_interface": {
+            "type": "str",
+            "nullable": true
+        },
+        "python_env_dir": {
+            "type": "str",
+            "nullable": true
+        },
+        "dask_local_dir": {
+            "type": "str"
+        },
+        "log_dir": {
+            "type": "str",
+            "nullable": true
+        },
+        "security": {
+            "type": "boolean"
+        },
+        "dashboard_port": {
+            "type": "int",
+            "nullable": true,
+            "min": 0
+        },
+        "death_timeout": {
+            "type": "number",
+            "min": 1
+        },
+        "worker_start_timeout": {
+            "type": "number",
+            "min": 1
+        },
+        "poll_interval": {
+            "type": "number",
+            "min": 1
+        },
+        "check_queue_limits": {
+            "type": "str",
+            "allowed": [
+                "error",
+                "warn",
+                "off"
+            ]
+        },
+        "dry_run": {
+            "type": "boolean"
+        },
+        "wait": {
+            "type": "boolean"
+        },
+        "worker_preload": {
+            "type": "list",
+            "nullable": true,
+            "schema": {
+                "type": "str"
+            }
+        },
+        "warm_imports": {
+            "type": "list",
+            "nullable": true,
+            "schema": {
+                "type": "str"
+            }
+        },
+        "xalt_libcrypto_fix": {
+            "type": "boolean"
+        },
+        "jobs": {
+            "type": "str",
+            "allowed": [
+                "single",
+                "per_node"
+            ]
+        },
+        "scheduler": {
+            "type": "str",
+            "allowed": [
+                "dedicated_node",
+                "login"
+            ]
+        },
+        "nodes_per_job": {
+            "type": "int",
+            "min": 1
+        },
+        "allow_login_node": {
+            "type": "boolean"
+        }
+    },
+    "submit_dedicated": {
+        "number_of_nodes": {
+            "type": "int",
+            "min": 1
+        },
+        "queue": {
+            "type": "str",
+            "empty": false
+        },
+        "walltime": {
+            "type": "str",
+            "regex": "^(\\d+-)?\\d+(:\\d{1,2}){0,2}$"
+        },
+        "account": {
+            "type": "str",
+            "nullable": true
+        },
+        "system": {
+            "type": "str",
+            "nullable": true,
+            "allowed": [
+                "horizon",
+                "vista",
+                "stampede3",
+                "lonestar6"
+            ]
+        },
+        "workers_per_node": {
+            "type": "int",
+            "nullable": true,
+            "min": 1
+        },
+        "cores_per_node": {
+            "type": "int",
+            "nullable": true,
+            "min": 1
+        },
+        "memory_per_node": {
+            "type": "str",
+            "nullable": true
+        },
+        "worker_numeric_threads": {
+            "type": "int",
+            "nullable": true,
+            "min": 1
+        },
+        "worker_gpus": {
+            "nullable": true,
+            "anyof": [
+                {
+                    "type": "str",
+                    "allowed": [
+                        "all"
+                    ]
+                },
+                {
+                    "type": "list",
+                    "minlength": 1,
+                    "schema": {
+                        "type": "int",
+                        "min": 0
+                    }
+                }
+            ]
+        },
+        "worker_cpu_affinity": {
+            "nullable": true,
+            "anyof": [
+                {
+                    "type": "str",
+                    "allowed": [
+                        "gpu_socket"
+                    ]
+                },
+                {
+                    "type": "list",
+                    "minlength": 1,
+                    "schema": {
+                        "type": [
+                            "str",
+                            "list"
+                        ]
+                    }
+                }
+            ]
+        },
+        "worker_env": {
+            "type": "dict",
+            "nullable": true
+        },
+        "scheduler_interface": {
+            "type": "str",
+            "nullable": true
+        },
+        "worker_interface": {
+            "type": "str",
+            "nullable": true
+        },
+        "python_env_dir": {
+            "type": "str",
+            "nullable": true
+        },
+        "dask_local_dir": {
+            "type": "str"
+        },
+        "log_dir": {
+            "type": "str",
+            "nullable": true
+        },
+        "security": {
+            "type": "boolean"
+        },
+        "dashboard_port": {
+            "type": "int",
+            "nullable": true,
+            "min": 0
+        },
+        "death_timeout": {
+            "type": "number",
+            "min": 1
+        },
+        "worker_start_timeout": {
+            "type": "number",
+            "min": 1
+        },
+        "poll_interval": {
+            "type": "number",
+            "min": 1
+        },
+        "check_queue_limits": {
+            "type": "str",
+            "allowed": [
+                "error",
+                "warn",
+                "off"
+            ]
+        },
+        "dry_run": {
+            "type": "boolean"
+        },
+        "wait": {
+            "type": "boolean"
+        },
+        "worker_preload": {
+            "type": "list",
+            "nullable": true,
+            "schema": {
+                "type": "str"
+            }
+        },
+        "warm_imports": {
+            "type": "list",
+            "nullable": true,
+            "schema": {
+                "type": "str"
+            }
+        },
+        "xalt_libcrypto_fix": {
+            "type": "boolean"
+        },
+        "points": {
+            "type": "list",
+            "minlength": 1
+        }
+    }
+}
