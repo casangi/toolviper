@@ -109,12 +109,27 @@ class Settings:
         return self.number_of_nodes * self.workers_per_node
 
 
-def _node_plan(queue: profiles.Queue, cores: int, workers: int | None, gpus, affinity) -> list[placement.Placement]:
+def _node_plan(
+    queue: profiles.Queue, cores: int, workers: int | None, gpus, affinity
+) -> list[placement.Placement]:
     """The placements one node of ``queue`` would get, planned on the profile's node (its GPU count, CPU map and
     cores) before anything is submitted: a combination that cannot hold fails here, not on the compute nodes."""
-    fake = [placement.Gpu(i, f"GPU-profile-{i}", f"0000:{i + 1:02x}:00.0") for i in range(queue.gpus)]
-    return placement.plan(workers, gpus, affinity, environ={}, gpus=fake, topo={}, cpu_map=queue.gpu_cpu_map,
-                          online=list(range(cores)), allowed=list(range(cores)), sysfs="/nonexistent-sysfs")
+    fake = [
+        placement.Gpu(i, f"GPU-profile-{i}", f"0000:{i + 1:02x}:00.0")
+        for i in range(queue.gpus)
+    ]
+    return placement.plan(
+        workers,
+        gpus,
+        affinity,
+        environ={},
+        gpus=fake,
+        topo={},
+        cpu_map=queue.gpu_cpu_map,
+        online=list(range(cores)),
+        allowed=list(range(cores)),
+        sysfs="/nonexistent-sysfs",
+    )
 
 
 def resolve(args: dict) -> Settings:
@@ -124,7 +139,9 @@ def resolve(args: dict) -> Settings:
     queue = system.queue(args["queue"])
     walltime_s = limits.slurm_seconds(args["walltime"])
     if walltime_s is None:
-        raise ValueError(f"walltime={args['walltime']!r}: a Slurm time such as 02:00:00")
+        raise ValueError(
+            f"walltime={args['walltime']!r}: a Slurm time such as 02:00:00"
+        )
     if args["number_of_nodes"] < 1:
         raise ValueError("number_of_nodes must be at least 1")
     gpus = placement._positions(args["worker_gpus"])
@@ -133,47 +150,83 @@ def resolve(args: dict) -> Settings:
         affinity = list(affinity)
     nvidia = queue.gpus > 0 and queue.gpu_vendor == "nvidia"
     if not nvidia and (gpus is not None or affinity == "gpu_socket"):
-        logger.info(f"{system.name} queue {queue.name} has no NVIDIA GPUs: the workers get no GPU of their own")
+        logger.info(
+            f"{system.name} queue {queue.name} has no NVIDIA GPUs: the workers get no GPU of their own"
+        )
         gpus = None
         affinity = None if affinity == "gpu_socket" else affinity
     if gpus is None and affinity == "gpu_socket":
-        logger.info("worker_gpus=None: no GPU socket to pin to, so worker_cpu_affinity='gpu_socket' is dropped")
+        logger.info(
+            "worker_gpus=None: no GPU socket to pin to, so worker_cpu_affinity='gpu_socket' is dropped"
+        )
         affinity = None
     cores = args["cores_per_node"] or queue.cores
     asked = args["workers_per_node"]
     if gpus is not None or isinstance(affinity, list):
-        plan = _node_plan(queue, cores, asked, gpus, affinity)  # raises on GPU/CPU settings that cannot hold
+        plan = _node_plan(
+            queue, cores, asked, gpus, affinity
+        )  # raises on GPU/CPU settings that cannot hold
         workers = len(plan)
         shares = [len(p.cpus) for p in plan if p.cpus is not None]
     else:
         workers = asked or 1
         plan, shares = None, []
-    memory = args["memory_per_node"] or f"{int(queue.memory_gb * 0.9)}GB"  # leave the OS and page cache a share
+    memory = (
+        args["memory_per_node"] or f"{int(queue.memory_gb * 0.9)}GB"
+    )  # leave the OS and page cache a share
     per_worker = dask.utils.parse_bytes(memory) // workers
     if per_worker <= 0:
-        raise ValueError(f"memory_per_node={memory!r} gives the {workers} workers no memory")
-    env = placement.check_worker_env(args["worker_env"], gpus, affinity)  # the login environment goes to the jobs
+        raise ValueError(
+            f"memory_per_node={memory!r} gives the {workers} workers no memory"
+        )
+    env = placement.check_worker_env(
+        args["worker_env"], gpus, affinity
+    )  # the login environment goes to the jobs
     # one value for every worker (it is set before the worker processes start): the smallest CPU share, so no
     # worker runs more numeric threads than it has cores
-    numeric = args["worker_numeric_threads"] or (min(shares) if shares else max(1, cores // workers))
+    numeric = args["worker_numeric_threads"] or (
+        min(shares) if shares else max(1, cores // workers)
+    )
     if args["jobs"] == "per_node" and args["number_of_nodes"] % args["nodes_per_job"]:
-        raise ValueError(f"number_of_nodes={args['number_of_nodes']} is not a multiple of nodes_per_job="
-                         f"{args['nodes_per_job']}: every job has nodes_per_job nodes")
+        raise ValueError(
+            f"number_of_nodes={args['number_of_nodes']} is not a multiple of nodes_per_job="
+            f"{args['nodes_per_job']}: every job has nodes_per_job nodes"
+        )
     scratch = os.environ.get("SCRATCH") or os.path.expanduser("~")
     return Settings(
-        number_of_nodes=args["number_of_nodes"], queue=queue.name, walltime=args["walltime"], walltime_s=walltime_s,
-        account=args["account"], system=system, jobs=args["jobs"], scheduler=args["scheduler"],
-        nodes_per_job=args["nodes_per_job"], workers_per_node=workers, cores_per_node=cores,
+        number_of_nodes=args["number_of_nodes"],
+        queue=queue.name,
+        walltime=args["walltime"],
+        walltime_s=walltime_s,
+        account=args["account"],
+        system=system,
+        jobs=args["jobs"],
+        scheduler=args["scheduler"],
+        nodes_per_job=args["nodes_per_job"],
+        workers_per_node=workers,
+        cores_per_node=cores,
         memory_per_worker=dask.utils.format_bytes(per_worker).replace(" ", ""),
         numeric_threads=numeric,
-        worker_gpus=gpus, worker_cpu_affinity=affinity, cpu_map=queue.gpu_cpu_map, worker_env=env,
-        scheduler_interface=args["scheduler_interface"], worker_interface=args["worker_interface"],
-        python=args["python_env_dir"] or sys.executable, dask_local_dir=args["dask_local_dir"],
-        log_dir=slurm.expand_path(args["log_dir"] or os.path.join(scratch, "toolviper-tacc")),
-        security=args["security"], dashboard_port=args["dashboard_port"], death_timeout=args["death_timeout"],
-        worker_start_timeout=args["worker_start_timeout"], poll_interval=args["poll_interval"],
-        check_queue_limits=args["check_queue_limits"], worker_preload=list(args["worker_preload"] or []),
-        warm_imports=list(args["warm_imports"] or []), xalt_libcrypto_fix=args["xalt_libcrypto_fix"],
+        worker_gpus=gpus,
+        worker_cpu_affinity=affinity,
+        cpu_map=queue.gpu_cpu_map,
+        worker_env=env,
+        scheduler_interface=args["scheduler_interface"],
+        worker_interface=args["worker_interface"],
+        python=args["python_env_dir"] or sys.executable,
+        dask_local_dir=args["dask_local_dir"],
+        log_dir=slurm.expand_path(
+            args["log_dir"] or os.path.join(scratch, "toolviper-tacc")
+        ),
+        security=args["security"],
+        dashboard_port=args["dashboard_port"],
+        death_timeout=args["death_timeout"],
+        worker_start_timeout=args["worker_start_timeout"],
+        poll_interval=args["poll_interval"],
+        check_queue_limits=args["check_queue_limits"],
+        worker_preload=list(args["worker_preload"] or []),
+        warm_imports=list(args["warm_imports"] or []),
+        xalt_libcrypto_fix=args["xalt_libcrypto_fix"],
         dry_run=args["dry_run"],
     )
 
@@ -185,15 +238,19 @@ def check_security_support(settings: Settings) -> None:
         try:
             import cryptography  # noqa: F401
         except ImportError:
-            raise RuntimeError("security=True makes a TLS certificate for the run, which needs the cryptography "
-                               "package: pip install cryptography (or toolviper[hpc])") from None
+            raise RuntimeError(
+                "security=True makes a TLS certificate for the run, which needs the cryptography "
+                "package: pip install cryptography (or toolviper[hpc])"
+            ) from None
 
 
 def warn_about_pythonpath() -> None:
     """The jobs run with PYTHONPATH unset (TACC's python modules set it to their own packages)."""
     if os.environ.get("PYTHONPATH"):
-        logger.warning(f"PYTHONPATH={os.environ['PYTHONPATH']} is not passed to the jobs (their scripts unset it): "
-                       "install what it provides into the environment (pip install -e ...)")
+        logger.warning(
+            f"PYTHONPATH={os.environ['PYTHONPATH']} is not passed to the jobs (their scripts unset it): "
+            "install what it provides into the environment (pip install -e ...)"
+        )
 
 
 # ------------------------------------------------------------------ shared pieces
@@ -201,7 +258,10 @@ def warn_about_pythonpath() -> None:
 
 def new_run_dir(settings: Settings, label: str) -> str:
     """A folder for this run's scripts, scheduler files, certificates and logs, readable by its owner only."""
-    path = os.path.join(settings.log_dir, f"{time.strftime('%Y%m%d-%H%M%S')}-{label}-{uuid.uuid4().hex[:6]}")
+    path = os.path.join(
+        settings.log_dir,
+        f"{time.strftime('%Y%m%d-%H%M%S')}-{label}-{uuid.uuid4().hex[:6]}",
+    )
     os.makedirs(path, mode=0o700)
     os.chmod(path, 0o700)
     return path
@@ -216,8 +276,11 @@ def write_tls(run_dir: str) -> dict[str, str]:
     folder = os.path.join(run_dir, "tls")
     os.makedirs(folder, mode=0o700, exist_ok=True)
     paths = {}
-    for name, text in (("ca", temporary.tls_ca_file), ("cert", temporary.tls_scheduler_cert),
-                       ("key", temporary.tls_scheduler_key)):
+    for name, text in (
+        ("ca", temporary.tls_ca_file),
+        ("cert", temporary.tls_scheduler_cert),
+        ("key", temporary.tls_scheduler_key),
+    ):
         paths[name] = os.path.join(folder, f"{name}.pem")
         descriptor = os.open(paths[name], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w") as f:
@@ -230,9 +293,16 @@ def tls_security(paths: dict[str, str] | None):
         return None
     from distributed.security import Security
 
-    return Security(tls_ca_file=paths["ca"], tls_scheduler_cert=paths["cert"], tls_scheduler_key=paths["key"],
-                    tls_worker_cert=paths["cert"], tls_worker_key=paths["key"], tls_client_cert=paths["cert"],
-                    tls_client_key=paths["key"], require_encryption=True)
+    return Security(
+        tls_ca_file=paths["ca"],
+        tls_scheduler_cert=paths["cert"],
+        tls_scheduler_key=paths["key"],
+        tls_worker_cert=paths["cert"],
+        tls_worker_key=paths["key"],
+        tls_client_cert=paths["cert"],
+        tls_client_key=paths["key"],
+        require_encryption=True,
+    )
 
 
 def tls_paths(run_dir: str) -> dict[str, str] | None:
@@ -242,19 +312,36 @@ def tls_paths(run_dir: str) -> dict[str, str] | None:
     return {name: os.path.join(folder, f"{name}.pem") for name in ("ca", "cert", "key")}
 
 
-def check_limits(settings: Settings, nodes_per_job: int, n_jobs: int, max_jobs_if_unknown: int | None = None,
-                 run=subprocess.run, n_queued: int | None = None) -> str:
+def check_limits(
+    settings: Settings,
+    nodes_per_job: int,
+    n_jobs: int,
+    max_jobs_if_unknown: int | None = None,
+    run=subprocess.run,
+    n_queued: int | None = None,
+) -> str:
     """The limits report; raises (``check_queue_limits="error"``) or logs (``"warn"``) when the jobs would not run at
     once. ``"off"`` skips the check."""
     if settings.check_queue_limits == "off":
         return "queue limits not checked (check_queue_limits='off')"
     found_limits = limits.queue_limits(settings.queue, settings.system, run)
     usage = limits.queue_usage(settings.queue, run=run)
-    text = limits.report(found_limits, usage, nodes_per_job, n_jobs, settings.walltime_s)
-    found = limits.check(found_limits, usage, nodes_per_job, n_jobs, settings.walltime_s, max_jobs_if_unknown,
-                         n_queued=n_queued)
+    text = limits.report(
+        found_limits, usage, nodes_per_job, n_jobs, settings.walltime_s
+    )
+    found = limits.check(
+        found_limits,
+        usage,
+        nodes_per_job,
+        n_jobs,
+        settings.walltime_s,
+        max_jobs_if_unknown,
+        n_queued=n_queued,
+    )
     if found:
-        message = "the jobs would not run at once:\n  " + "\n  ".join(found) + "\n" + text
+        message = (
+            "the jobs would not run at once:\n  " + "\n  ".join(found) + "\n" + text
+        )
         if settings.check_queue_limits == "error" and not settings.dry_run:
             raise ValueError(message + "\n(check_queue_limits='warn' submits anyway)")
         logger.warning(message)
@@ -262,31 +349,79 @@ def check_limits(settings: Settings, nodes_per_job: int, n_jobs: int, max_jobs_i
     return text
 
 
-def node_worker_command(settings: Settings, *, scheduler_file: str, name: str, node_offset: int = 0,
-                        tls: dict | None = None, scheduler_file_timeout: float | None = None) -> list[str]:
+def node_worker_command(
+    settings: Settings,
+    *,
+    scheduler_file: str,
+    name: str,
+    node_offset: int = 0,
+    tls: dict | None = None,
+    scheduler_file_timeout: float | None = None,
+) -> list[str]:
     """``python -m toolviper.dask.hpc.node_worker ...`` for this run's workers (names ``<name>-<node>-<i>``)."""
-    command = [settings.python, "-m", "toolviper.dask.hpc.node_worker", "--scheduler-file", scheduler_file,
-               "--name", name, "--nthreads", "1", "--memory-limit", settings.memory_per_worker,
-               "--death-timeout", str(int(settings.death_timeout)), "--node-offset", str(node_offset)]
+    command = [
+        settings.python,
+        "-m",
+        "toolviper.dask.hpc.node_worker",
+        "--scheduler-file",
+        scheduler_file,
+        "--name",
+        name,
+        "--nthreads",
+        "1",
+        "--memory-limit",
+        settings.memory_per_worker,
+        "--death-timeout",
+        str(int(settings.death_timeout)),
+        "--node-offset",
+        str(node_offset),
+    ]
     if scheduler_file_timeout:
         command += ["--scheduler-file-timeout", str(int(scheduler_file_timeout))]
     if settings.dask_local_dir:
         command += ["--local-directory", settings.dask_local_dir]
     if tls:
-        command += ["--tls-ca-file", tls["ca"], "--tls-cert", tls["cert"], "--tls-key", tls["key"]]
+        command += [
+            "--tls-ca-file",
+            tls["ca"],
+            "--tls-cert",
+            tls["cert"],
+            "--tls-key",
+            tls["key"],
+        ]
     return command + node_worker_options(settings)
 
 
 def node_worker_options(settings: Settings) -> list[str]:
     """The node_worker options of the placement, environment and preloads (dask-jobqueue gives the others)."""
-    command = ["--nworkers", str(settings.workers_per_node), "--numeric-threads", str(settings.numeric_threads)]
+    command = [
+        "--nworkers",
+        str(settings.workers_per_node),
+        "--numeric-threads",
+        str(settings.numeric_threads),
+    ]
     if settings.worker_interface:
         command += ["--interface", settings.worker_interface]
     gpus = settings.worker_gpus
-    command += ["--gpus", "none" if gpus is None else "all" if gpus == "all" else ",".join(map(str, gpus))]
+    command += [
+        "--gpus",
+        "none"
+        if gpus is None
+        else "all"
+        if gpus == "all"
+        else ",".join(map(str, gpus)),
+    ]
     affinity = settings.worker_cpu_affinity
-    command += ["--cpu-affinity", "none" if affinity is None else affinity if isinstance(affinity, str)
-                else ";".join(placement.format_cpulist(placement.parse_cpulist(a)) for a in affinity)]
+    command += [
+        "--cpu-affinity",
+        "none"
+        if affinity is None
+        else affinity
+        if isinstance(affinity, str)
+        else ";".join(
+            placement.format_cpulist(placement.parse_cpulist(a)) for a in affinity
+        ),
+    ]
     if settings.cpu_map and affinity == "gpu_socket":
         command += ["--cpu-map", json.dumps(settings.cpu_map, separators=(",", ":"))]
     for key, value in settings.worker_env.items():
@@ -304,37 +439,59 @@ def job_prologue(settings: Settings) -> list[str]:
     if settings.xalt_libcrypto_fix:
         line = slurm.libcrypto_preload(settings.python)
         if line is None:
-            raise FileNotFoundError(f"xalt_libcrypto_fix: no lib/libcrypto.so.3 next to {settings.python}")
+            raise FileNotFoundError(
+                f"xalt_libcrypto_fix: no lib/libcrypto.so.3 next to {settings.python}"
+            )
         lines.append(line)
     return lines
 
 
-def _scheduler_cluster(settings: Settings, interface: str, tls: dict | None, scheduler_file: str,
-                       dashboard_address: str, dashboard: bool):
+def _scheduler_cluster(
+    settings: Settings,
+    interface: str,
+    tls: dict | None,
+    scheduler_file: str,
+    dashboard_address: str,
+    dashboard: bool,
+):
     """A cluster that is only a scheduler (its workers come from jobs), writing its address to ``scheduler_file``.
     The scheduler's HTTP server (the dashboard if wanted, and always the /info pages with worker logs and errors,
     /json and /metrics) has no authentication, and TLS covers only Dask's own connections: it binds
     ``dashboard_address``, on the loopback interface. Reach it through an SSH tunnel."""
     security = tls_security(tls)
     with dask.config.set(_http_routes(dashboard)):
-        return distributed.LocalCluster(n_workers=0, interface=interface, protocol="tls://" if security else "tcp://",
-                                        security=security, dashboard_address=None,
-                                        scheduler_kwargs={"scheduler_file": scheduler_file, "dashboard": dashboard,
-                                                          "dashboard_address": dashboard_address})
+        return distributed.LocalCluster(
+            n_workers=0,
+            interface=interface,
+            protocol="tls://" if security else "tcp://",
+            security=security,
+            dashboard_address=None,
+            scheduler_kwargs={
+                "scheduler_file": scheduler_file,
+                "dashboard": dashboard,
+                "dashboard_address": dashboard_address,
+            },
+        )
 
 
 def _http_routes(dashboard: bool) -> dict:
     """Without a dashboard the scheduler's HTTP server serves its health check only: its /info pages (worker logs,
     exceptions, call stacks), /json, /metrics and /eventstream have no authentication, and on a shared login node
     every user of that node can reach its loopback port."""
-    return {} if dashboard else {"distributed.scheduler.http.routes": ["distributed.http.health"]}
+    return (
+        {}
+        if dashboard
+        else {"distributed.scheduler.http.routes": ["distributed.http.health"]}
+    )
 
 
 def _log_dashboard(cluster, where: str) -> None:
     port = getattr(getattr(cluster.scheduler, "http_server", None), "port", None)
     if port:
-        logger.info(f"dashboard on {where}'s loopback port {port}: ssh -L {port}:localhost:{port} {where}, then "
-                    f"http://localhost:{port}/status")
+        logger.info(
+            f"dashboard on {where}'s loopback port {port}: ssh -L {port}:localhost:{port} {where}, then "
+            f"http://localhost:{port}/status"
+        )
 
 
 def _wait_and_check(client, settings: Settings) -> None:
@@ -343,18 +500,30 @@ def _wait_and_check(client, settings: Settings) -> None:
     from distributed.exceptions import WorkerStartTimeoutError
 
     try:
-        client.wait_for_workers(n_workers=settings.n_workers, timeout=settings.worker_start_timeout)
+        client.wait_for_workers(
+            n_workers=settings.n_workers, timeout=settings.worker_start_timeout
+        )
     except (TimeoutError, WorkerStartTimeoutError) as e:
         workers = client.scheduler_info().get("workers", {})
         hosts = sorted({w.get("host") for w in workers.values()})
-        raise RuntimeError(f"{len(workers)} of {settings.n_workers} workers started in {settings.worker_start_timeout:.0f} s "
-                           f"(hosts {hosts}): see the job's node logs") from e
-    reports = client.run(placement.worker_report, list(settings.worker_env), on_error="return")
+        raise RuntimeError(
+            f"{len(workers)} of {settings.n_workers} workers started in {settings.worker_start_timeout:.0f} s "
+            f"(hosts {hosts}): see the job's node logs"
+        ) from e
+    reports = client.run(
+        placement.worker_report, list(settings.worker_env), on_error="return"
+    )
     found = []
     for address, report in reports.items():
-        found += ([f"worker {address}: {report!r}"] if isinstance(report, BaseException) else placement.problems(report))
+        found += (
+            [f"worker {address}: {report!r}"]
+            if isinstance(report, BaseException)
+            else placement.problems(report)
+        )
     if found:
-        raise RuntimeError("the workers do not run where they were placed:\n  " + "\n  ".join(found))
+        raise RuntimeError(
+            "the workers do not run where they were placed:\n  " + "\n  ".join(found)
+        )
     client.worker_placement = reports
 
 
@@ -364,12 +533,24 @@ def _wait_and_check(client, settings: Settings) -> None:
 def _driver_command() -> list[str]:
     """The command that started this process, to run again on node 0; refuses what cannot be run again."""
     argv = list(getattr(sys, "orig_argv", []) or [])
-    interactive = hasattr(sys, "ps1") or "ipykernel" in sys.modules or not argv or sys.argv[:1] in ([""], ["-c"])
+    interactive = (
+        hasattr(sys, "ps1")
+        or "ipykernel" in sys.modules
+        or not argv
+        or sys.argv[:1] in ([""], ["-c"])
+    )
     if interactive or "-c" in argv[1:2]:
-        raise ValueError("scheduler='dedicated_node' runs your script again on the job's first node, so it must be a "
-                         "script (python script.py ...): from python -c, a REPL or a notebook use scheduler='login'")
+        raise ValueError(
+            "scheduler='dedicated_node' runs your script again on the job's first node, so it must be a "
+            "script (python script.py ...): from python -c, a REPL or a notebook use scheduler='login'"
+        )
     script = sys.argv[0]
-    if script and script != "-m" and not os.path.isabs(script) and not os.path.exists(script):
+    if (
+        script
+        and script != "-m"
+        and not os.path.isabs(script)
+        and not os.path.exists(script)
+    ):
         raise ValueError(f"cannot find the script {script!r} from {os.getcwd()}")
     return [sys.executable, *argv[1:]]
 
@@ -380,7 +561,9 @@ def current_point() -> Any:
     return json.loads(text) if text else None
 
 
-def _dedicated_scripts(settings: Settings, run_dir: str, tls: dict | None, points: list) -> list[tuple[str, str]]:
+def _dedicated_scripts(
+    settings: Settings, run_dir: str, tls: dict | None, points: list
+) -> list[tuple[str, str]]:
     """(sbatch script path, text) per point; each job's wrapper runs the driver on node 0 and the workers elsewhere."""
     driver = _driver_command()
     out = []
@@ -391,28 +574,53 @@ def _dedicated_scripts(settings: Settings, run_dir: str, tls: dict | None, point
             exports[POINT] = json.dumps(point)
         # the driver writes the scheduler file once your script reaches tacc_client, after its imports, which can take
         # minutes on a cold shared file system: the workers wait for it as long as the job may run
-        worker = node_worker_command(settings, scheduler_file=scheduler_file, name=f"tacc{index}", node_offset=1, tls=tls,
-                                     scheduler_file_timeout=max(settings.walltime_s, settings.death_timeout))
+        worker = node_worker_command(
+            settings,
+            scheduler_file=scheduler_file,
+            name=f"tacc{index}",
+            node_offset=1,
+            tls=tls,
+            scheduler_file_timeout=max(settings.walltime_s, settings.death_timeout),
+        )
         wrapper = os.path.join(run_dir, f"node-{index}.sh")
         with open(wrapper, "w") as f:
-            f.write("\n".join([
-                "#!/bin/bash",
-                "# generated by toolviper.dask.hpc: node 0 runs the scheduler and the driver, the others the workers",
-                f"cd {shlex.quote(os.getcwd())}",
-                *slurm.env_exports(exports),
-                'if [ "${SLURM_NODEID}" -eq 0 ]; then',
-                f"    export {ROLE}=driver",
-                f"    exec {shlex.join(driver)}",
-                "else",
-                f"    exec {shlex.join(worker)}",
-                "fi", ""]))
+            f.write(
+                "\n".join(
+                    [
+                        "#!/bin/bash",
+                        "# generated by toolviper.dask.hpc: node 0 runs the scheduler and the driver, the others the workers",
+                        f"cd {shlex.quote(os.getcwd())}",
+                        *slurm.env_exports(exports),
+                        'if [ "${SLURM_NODEID}" -eq 0 ]; then',
+                        f"    export {ROLE}=driver",
+                        f"    exec {shlex.join(driver)}",
+                        "else",
+                        f"    exec {shlex.join(worker)}",
+                        "fi",
+                        "",
+                    ]
+                )
+            )
         os.chmod(wrapper, 0o700)
         nodes = settings.number_of_nodes + 1
-        lines = slurm.header(job_name="dask-dedicated", queue=settings.queue, nodes=nodes, walltime=settings.walltime,
-                             output=os.path.join(run_dir, f"job-{index}-%j.out"), account=settings.account)
-        body = [*job_prologue(settings), slurm.warmup_line(settings.python, settings.warm_imports, nodes),
-                slurm.srun_line(nodes, settings.cores_per_node, wrapper,
-                                output=os.path.join(run_dir, f"job-{index}-%j-node%n.out"))]
+        lines = slurm.header(
+            job_name="dask-dedicated",
+            queue=settings.queue,
+            nodes=nodes,
+            walltime=settings.walltime,
+            output=os.path.join(run_dir, f"job-{index}-%j.out"),
+            account=settings.account,
+        )
+        body = [
+            *job_prologue(settings),
+            slurm.warmup_line(settings.python, settings.warm_imports, nodes),
+            slurm.srun_line(
+                nodes,
+                settings.cores_per_node,
+                wrapper,
+                output=os.path.join(run_dir, f"job-{index}-%j-node%n.out"),
+            ),
+        ]
         path = os.path.join(run_dir, f"job-{index}.sbatch")
         out.append((path, slurm.script(lines, body)))
     return out
@@ -421,11 +629,15 @@ def _dedicated_scripts(settings: Settings, run_dir: str, tls: dict | None, point
 def _submit_dedicated(settings: Settings, points: list | None, wait: bool):
     points = list(points) if points else [None]
     if slurm.in_allocation():
-        raise RuntimeError("sbatch does not work inside a job on TACC's systems: submit from a login node")
+        raise RuntimeError(
+            "sbatch does not work inside a job on TACC's systems: submit from a login node"
+        )
     if not settings.dry_run:
         slurm.require_slurm()
     check_security_support(settings)
-    report = check_limits(settings, settings.number_of_nodes + 1, 1, n_queued=len(points))
+    report = check_limits(
+        settings, settings.number_of_nodes + 1, 1, n_queued=len(points)
+    )
     warn_about_pythonpath()
     run_dir = new_run_dir(settings, "dedicated")
     tls = write_tls(run_dir) if settings.security else None
@@ -443,17 +655,28 @@ def _submit_dedicated(settings: Settings, points: list | None, wait: bool):
         except RuntimeError as e:
             if not jobs:
                 raise
-            raise RuntimeError(f"job {index + 1} of {len(scripts)} was rejected; jobs {', '.join(jobs)} are already "
-                               f"queued and will run (scancel {' '.join(jobs)} to drop them):\n{e}") from e
-        print(f"submitted job {jobs[-1]} ({index + 1} of {len(scripts)}): {settings.number_of_nodes + 1} nodes, "
-              "node 0 runs the scheduler and your script", flush=True)
+            raise RuntimeError(
+                f"job {index + 1} of {len(scripts)} was rejected; jobs {', '.join(jobs)} are already "
+                f"queued and will run (scancel {' '.join(jobs)} to drop them):\n{e}"
+            ) from e
+        print(
+            f"submitted job {jobs[-1]} ({index + 1} of {len(scripts)}): {settings.number_of_nodes + 1} nodes, "
+            "node 0 runs the scheduler and your script",
+            flush=True,
+        )
     print(f"logs: {run_dir}/job-*.out (node 0: job-*-node0.out)", flush=True)
     if not wait:
         raise SystemExit(0)
     states = [slurm.wait_for_job(job, settings.poll_interval) for job in jobs]
-    print(f"job states: {dict(zip(jobs, states))}"
-          + (" (UNKNOWN: Slurm's accounting never recorded the end; see the job logs)" if "UNKNOWN" in states else ""),
-          flush=True)
+    print(
+        f"job states: {dict(zip(jobs, states, strict=True))}"
+        + (
+            " (UNKNOWN: Slurm's accounting never recorded the end; see the job logs)"
+            if "UNKNOWN" in states
+            else ""
+        ),
+        flush=True,
+    )
     raise SystemExit(0 if all(s == "COMPLETED" for s in states) else 1)
 
 
@@ -463,14 +686,28 @@ def _driver(settings: Settings):
 
     run_dir, index = os.environ[RUN_DIR], os.environ.get(JOB_INDEX, "0")
     tls = tls_paths(run_dir)
-    if settings.security and tls is None:  # never fall back to a scheduler anyone on the cluster could use
-        raise RuntimeError(f"security=True but the run's certificate is missing ({run_dir}/tls; purged from $SCRATCH?): "
-                           "submit again")
+    if (
+        settings.security and tls is None
+    ):  # never fall back to a scheduler anyone on the cluster could use
+        raise RuntimeError(
+            f"security=True but the run's certificate is missing ({run_dir}/tls; purged from $SCRATCH?): "
+            "submit again"
+        )
     _set_up_dask(settings.dask_local_dir, settings.numeric_threads)
-    interface = settings.scheduler_interface or settings.system.compute_interface or network.scheduler_interface()
+    interface = (
+        settings.scheduler_interface
+        or settings.system.compute_interface
+        or network.scheduler_interface()
+    )
     address = f"127.0.0.1:{settings.dashboard_port or 0}"  # loopback only: ssh -L <port>:localhost:<port> <node>
-    cluster = _scheduler_cluster(settings, interface, tls, os.path.join(run_dir, f"scheduler-{index}.json"), address,
-                                 dashboard=settings.dashboard_port is not None)
+    cluster = _scheduler_cluster(
+        settings,
+        interface,
+        tls,
+        os.path.join(run_dir, f"scheduler-{index}.json"),
+        address,
+        dashboard=settings.dashboard_port is not None,
+    )
     if settings.dashboard_port is not None:
         _log_dashboard(cluster, os.uname().nodename)
     client = toolviper.dask.menrva.MenrvaClient(cluster, connect_by_address=True)
@@ -487,7 +724,9 @@ def _driver(settings: Settings):
             pass
 
     atexit.register(shutdown)
-    logger.info(f"driver on {os.uname().nodename}: {settings.n_workers} workers on {settings.number_of_nodes} nodes")
+    logger.info(
+        f"driver on {os.uname().nodename}: {settings.n_workers} workers on {settings.number_of_nodes} nodes"
+    )
     return client
 
 
@@ -496,7 +735,9 @@ def _driver(settings: Settings):
 
 def _login(settings: Settings):
     if slurm.in_allocation():
-        raise RuntimeError("sbatch does not work inside a job on TACC's systems: run scheduler='login' on a login node")
+        raise RuntimeError(
+            "sbatch does not work inside a job on TACC's systems: run scheduler='login' on a login node"
+        )
     if not settings.dry_run:
         slurm.require_slurm()
     check_security_support(settings)
@@ -505,12 +746,29 @@ def _login(settings: Settings):
     run_dir = new_run_dir(settings, "login")
     tls = write_tls(run_dir) if settings.security else None
     scheduler_file = os.path.join(run_dir, "scheduler.json")
-    worker = node_worker_command(settings, scheduler_file=scheduler_file, name="tacc", tls=tls)
-    lines = slurm.header(job_name="dask-workers", queue=settings.queue, nodes=settings.number_of_nodes,
-                         walltime=settings.walltime, output=os.path.join(run_dir, "job-%j.out"), account=settings.account)
-    body = [*job_prologue(settings), slurm.warmup_line(settings.python, settings.warm_imports, settings.number_of_nodes),
-            slurm.srun_line(settings.number_of_nodes, settings.cores_per_node, shlex.join(worker),
-                            output=os.path.join(run_dir, "job-%j-node%n.out"))]
+    worker = node_worker_command(
+        settings, scheduler_file=scheduler_file, name="tacc", tls=tls
+    )
+    lines = slurm.header(
+        job_name="dask-workers",
+        queue=settings.queue,
+        nodes=settings.number_of_nodes,
+        walltime=settings.walltime,
+        output=os.path.join(run_dir, "job-%j.out"),
+        account=settings.account,
+    )
+    body = [
+        *job_prologue(settings),
+        slurm.warmup_line(
+            settings.python, settings.warm_imports, settings.number_of_nodes
+        ),
+        slurm.srun_line(
+            settings.number_of_nodes,
+            settings.cores_per_node,
+            shlex.join(worker),
+            output=os.path.join(run_dir, "job-%j-node%n.out"),
+        ),
+    ]
     path = os.path.join(run_dir, "workers.sbatch")
     text = slurm.script(lines, body)
     with open(path, "w") as f:
@@ -521,18 +779,33 @@ def _login(settings: Settings):
     from toolviper.dask.client import _set_up_dask
 
     _set_up_dask(settings.dask_local_dir, settings.numeric_threads)
-    interface = settings.scheduler_interface or settings.system.login_interface or network.scheduler_interface()
-    cluster = _scheduler_cluster(settings, interface, tls, scheduler_file, f"localhost:{settings.dashboard_port or 0}",
-                                 dashboard=settings.dashboard_port is not None)
+    interface = (
+        settings.scheduler_interface
+        or settings.system.login_interface
+        or network.scheduler_interface()
+    )
+    cluster = _scheduler_cluster(
+        settings,
+        interface,
+        tls,
+        scheduler_file,
+        f"localhost:{settings.dashboard_port or 0}",
+        dashboard=settings.dashboard_port is not None,
+    )
     if settings.dashboard_port is not None:
-        _log_dashboard(cluster, "this login node (other users of the node can reach it too)")
+        _log_dashboard(
+            cluster, "this login node (other users of the node can reach it too)"
+        )
     job_id = None
     guard = None
     client = None
     try:
         job_id = slurm.submit(path)
         guard = _signal_guard(job_id, cluster)
-        print(f"submitted worker job {job_id} ({settings.number_of_nodes} nodes); logs: {run_dir}", flush=True)
+        print(
+            f"submitted worker job {job_id} ({settings.number_of_nodes} nodes); logs: {run_dir}",
+            flush=True,
+        )
         client = toolviper.dask.menrva.MenrvaClient(cluster, connect_by_address=True)
         _wait_and_check(client, settings)
     except BaseException:
@@ -544,17 +817,21 @@ def _login(settings: Settings):
         cluster.close()
         raise
     client.tacc_job_id = job_id
-    client.on_shutdown += [lambda: slurm.cancel(job_id)] + ([guard.restore] if guard else [])
+    client.on_shutdown += [lambda: slurm.cancel(job_id)] + (
+        [guard.restore] if guard else []
+    )
     weakref.finalize(client, slurm.cancel, job_id)
     atexit.register(slurm.cancel, job_id)
     return client
 
 
-def _signal_guard(job_id: str | None, cluster) -> "slurm.CancelOnSignal | None":
+def _signal_guard(job_id: str | None, cluster) -> slurm.CancelOnSignal | None:
     """SIGHUP/SIGTERM cancel the job and close the cluster; signal handlers can be installed from the main thread
     only, so elsewhere the run is unguarded (logged)."""
     if threading.current_thread() is not threading.main_thread():
-        logger.info("not on the main thread: SIGHUP and SIGTERM will not cancel this run's jobs")
+        logger.info(
+            "not on the main thread: SIGHUP and SIGTERM will not cancel this run's jobs"
+        )
         return None
     return slurm.CancelOnSignal(job_id, cleanup=cluster.close).install()
 
@@ -572,7 +849,9 @@ def _jobqueue():
     if dask.config.get("jobqueue", default=None) is None:
         import yaml
 
-        with open(os.path.join(os.path.dirname(dask_jobqueue.__file__), "jobqueue.yaml")) as f:
+        with open(
+            os.path.join(os.path.dirname(dask_jobqueue.__file__), "jobqueue.yaml")
+        ) as f:
             dask.config.update_defaults(yaml.safe_load(f))
     return dask_jobqueue
 
@@ -599,7 +878,9 @@ def note_jobs(first_seen: dict, worker_names, grouped: bool, now: float) -> None
             del first_seen[job]
 
 
-def spare_young(names, first_seen: dict, grouped: bool, now: float, minimum_billed_s: float) -> tuple[list, list]:
+def spare_young(
+    names, first_seen: dict, grouped: bool, now: float, minimum_billed_s: float
+) -> tuple[list, list]:
     """(kept, closing): the workers of jobs seen less than ``minimum_billed_s`` ago are kept."""
     young = {job for job, seen in first_seen.items() if now - seen < minimum_billed_s}
     kept = [n for n in names if job_name(n, grouped) in young]
@@ -627,12 +908,23 @@ def tacc_slurm_cluster_class():
         ``minimum_billed_s`` ago (it is billed for that long anyway). A job's start is when one of its workers first
         appeared, noted on every adapt cycle; a job still pending has no workers and is dropped at once."""
 
-        def __init__(self, *args, minimum_billed_s: float = 900.0, grouped: bool = True, **kwargs):
-            self._minimum_billed_s, self._grouped, self._first_seen = minimum_billed_s, grouped, {}
-            super().__init__(*args, worker_key=functools.partial(job_key, grouped=grouped), **kwargs)
+        def __init__(
+            self, *args, minimum_billed_s: float = 900.0, grouped: bool = True, **kwargs
+        ):
+            self._minimum_billed_s, self._grouped, self._first_seen = (
+                minimum_billed_s,
+                grouped,
+                {},
+            )
+            super().__init__(
+                *args, worker_key=functools.partial(job_key, grouped=grouped), **kwargs
+            )
 
         def _note(self) -> None:
-            names = [info.get("name") for info in (self.cluster.scheduler_info.get("workers") or {}).values()]
+            names = [
+                info.get("name")
+                for info in (self.cluster.scheduler_info.get("workers") or {}).values()
+            ]
             note_jobs(self._first_seen, names, self._grouped, time.time())
 
         async def recommendations(self, target):
@@ -642,10 +934,18 @@ def tacc_slurm_cluster_class():
         async def workers_to_close(self, target):
             names = await super().workers_to_close(target)
             self._note()
-            kept, closing = spare_young(names, self._first_seen, self._grouped, time.time(), self._minimum_billed_s)
+            kept, closing = spare_young(
+                names,
+                self._first_seen,
+                self._grouped,
+                time.time(),
+                self._minimum_billed_s,
+            )
             if kept:
-                logger.info(f"not retiring {len(kept)} workers of jobs younger than the billed "
-                            f"{self._minimum_billed_s / 60:.0f} minutes")
+                logger.info(
+                    f"not retiring {len(kept)} workers of jobs younger than the billed "
+                    f"{self._minimum_billed_s / 60:.0f} minutes"
+                )
             return closing
 
     class TaccSLURMCluster(dask_jobqueue.SLURMCluster):
@@ -657,8 +957,14 @@ def tacc_slurm_cluster_class():
 
         def adapt(self, *args, **kwargs):
             grouped = self._dummy_job.worker_processes > 1
-            kwargs.setdefault("Adaptive", functools.partial(TaccAdaptive, minimum_billed_s=self._minimum_billed_s,
-                                                            grouped=grouped))
+            kwargs.setdefault(
+                "Adaptive",
+                functools.partial(
+                    TaccAdaptive,
+                    minimum_billed_s=self._minimum_billed_s,
+                    grouped=grouped,
+                ),
+            )
             return super().adapt(*args, **kwargs)
 
     return TaccSLURMCluster
@@ -666,9 +972,13 @@ def tacc_slurm_cluster_class():
 
 def _per_node(settings: Settings):
     if slurm.in_allocation():
-        raise RuntimeError("sbatch does not work inside a job on TACC's systems: run jobs='per_node' on a login node")
+        raise RuntimeError(
+            "sbatch does not work inside a job on TACC's systems: run jobs='per_node' on a login node"
+        )
     check_security_support(settings)
-    n_jobs = settings.number_of_nodes // settings.nodes_per_job  # resolve() checked it divides
+    n_jobs = (
+        settings.number_of_nodes // settings.nodes_per_job
+    )  # resolve() checked it divides
     report = check_limits(settings, settings.nodes_per_job, n_jobs, MAX_JOBS_IF_UNKNOWN)
     warn_about_pythonpath()
     run_dir = new_run_dir(settings, "per-node")
@@ -676,37 +986,68 @@ def _per_node(settings: Settings):
     per_job = settings.workers_per_node * settings.nodes_per_job
     # jobqueue gives the scheduler, --name, --nthreads, --memory-limit, --death-timeout, --local-directory, the
     # protocol and the TLS files itself, and joins every argument with spaces, unquoted: quote ours
-    options = ["--names", "jobqueue", "--job-workers", str(per_job), *node_worker_options(settings)]
+    options = [
+        "--names",
+        "jobqueue",
+        "--job-workers",
+        str(per_job),
+        *node_worker_options(settings),
+    ]
     options = [shlex.quote(str(option)) for option in options]
     python = settings.python
     if settings.nodes_per_job > 1:
-        python = slurm.srun_line(settings.nodes_per_job, settings.cores_per_node, settings.python,
-                                 output=os.path.join(run_dir, "job-%j-node%n.out"))
+        python = slurm.srun_line(
+            settings.nodes_per_job,
+            settings.cores_per_node,
+            settings.python,
+            output=os.path.join(run_dir, "job-%j-node%n.out"),
+        )
     prologue = job_prologue(settings)
-    warmup = slurm.warmup_line(settings.python, settings.warm_imports, settings.nodes_per_job)
+    warmup = slurm.warmup_line(
+        settings.python, settings.warm_imports, settings.nodes_per_job
+    )
     if warmup:
         prologue.append(warmup)
-    interface = settings.scheduler_interface or settings.system.login_interface or (
-        None if settings.dry_run else network.scheduler_interface())
+    interface = (
+        settings.scheduler_interface
+        or settings.system.login_interface
+        or (None if settings.dry_run else network.scheduler_interface())
+    )
     if not settings.dry_run:  # a dry run leaves this process's Dask config alone
         from toolviper.dask.client import _set_up_dask
 
-        _set_up_dask(settings.dask_local_dir, settings.numeric_threads)  # the scheduler runs in this process
+        _set_up_dask(
+            settings.dask_local_dir, settings.numeric_threads
+        )  # the scheduler runs in this process
     cluster_class = tacc_slurm_cluster_class()
     dashboard = settings.dashboard_port is not None
     # no authentication: loopback only, and without a dashboard only the health check
-    scheduler_options = {"dashboard": dashboard, "dashboard_address": f"localhost:{settings.dashboard_port or 0}"}
+    scheduler_options = {
+        "dashboard": dashboard,
+        "dashboard_address": f"localhost:{settings.dashboard_port or 0}",
+    }
     if interface:
         scheduler_options["interface"] = interface
     with dask.config.set(_http_routes(dashboard)):
-        cluster = _make_cluster(cluster_class, settings, per_job, run_dir, python, options, prologue, tls,
-                                scheduler_options)
+        cluster = _make_cluster(
+            cluster_class,
+            settings,
+            per_job,
+            run_dir,
+            python,
+            options,
+            prologue,
+            tls,
+            scheduler_options,
+        )
     if settings.dry_run:
         text = cluster.job_script()
         cluster.close()
         return {"run_dir": run_dir, "scripts": {"per job": text}, "limits": report}
     if dashboard:
-        _log_dashboard(cluster, "this login node (other users of the node can reach it too)")
+        _log_dashboard(
+            cluster, "this login node (other users of the node can reach it too)"
+        )
     guard = None
     client = None
     try:
@@ -716,7 +1057,11 @@ def _per_node(settings: Settings):
         for _ in range(n_jobs):
             cluster.worker_spec.update(cluster.new_worker_spec())
         cluster.sync(cluster._correct_state)
-        unsubmitted = [name for name, job in cluster.workers.items() if not getattr(job, "job_id", None)]
+        unsubmitted = [
+            name
+            for name, job in cluster.workers.items()
+            if not getattr(job, "job_id", None)
+        ]
         if unsubmitted:
             raise RuntimeError(f"jobs {unsubmitted} were not submitted")
         _wait_and_check(client, settings)
@@ -733,30 +1078,80 @@ def _per_node(settings: Settings):
     return client
 
 
-def _make_cluster(cluster_class, settings: Settings, per_job: int, run_dir: str, python: str, options: list,
-                  prologue: list, tls: dict | None, scheduler_options: dict):
+def _make_cluster(
+    cluster_class,
+    settings: Settings,
+    per_job: int,
+    run_dir: str,
+    python: str,
+    options: list,
+    prologue: list,
+    tls: dict | None,
+    scheduler_options: dict,
+):
     return cluster_class(
         minimum_billed_s=settings.system.minimum_billed_s,
-        processes=per_job, cores=per_job, memory=dask.utils.format_bytes(
-            dask.utils.parse_bytes(settings.memory_per_worker) * per_job).replace(" ", ""),
-        job_cpu=settings.cores_per_node, queue=settings.queue, account=settings.account, walltime=settings.walltime,
-        job_name="toolviper", log_directory=run_dir, local_directory=settings.dask_local_dir, python=python,
-        worker_command="toolviper.dask.hpc.node_worker", worker_extra_args=options,
+        processes=per_job,
+        cores=per_job,
+        memory=dask.utils.format_bytes(
+            dask.utils.parse_bytes(settings.memory_per_worker) * per_job
+        ).replace(" ", ""),
+        job_cpu=settings.cores_per_node,
+        queue=settings.queue,
+        account=settings.account,
+        walltime=settings.walltime,
+        job_name="toolviper",
+        log_directory=run_dir,
+        local_directory=settings.dask_local_dir,
+        python=python,
+        worker_command="toolviper.dask.hpc.node_worker",
+        worker_extra_args=options,
         job_directives_skip=["--mem", "-n 1"],
         job_extra_directives=[f"-N {settings.nodes_per_job}", "--ntasks-per-node=1"],
-        job_script_prologue=prologue, death_timeout=settings.death_timeout,
-        protocol="tls://" if tls else None, security=tls_security(tls), scheduler_options=scheduler_options,
+        job_script_prologue=prologue,
+        death_timeout=settings.death_timeout,
+        protocol="tls://" if tls else None,
+        security=tls_security(tls),
+        scheduler_options=scheduler_options,
     )
 
 
 # ------------------------------------------------------------------ the entry points
 
-_ARGUMENTS = ("number_of_nodes", "queue", "walltime", "account", "system", "jobs", "scheduler", "nodes_per_job",
-              "workers_per_node", "cores_per_node", "memory_per_node", "worker_numeric_threads", "worker_gpus",
-              "worker_cpu_affinity", "worker_env", "scheduler_interface", "worker_interface", "python_env_dir",
-              "dask_local_dir", "log_dir", "security", "dashboard_port", "death_timeout", "worker_start_timeout",
-              "poll_interval", "check_queue_limits", "allow_login_node", "dry_run", "wait", "worker_preload",
-              "warm_imports", "xalt_libcrypto_fix")
+_ARGUMENTS = (
+    "number_of_nodes",
+    "queue",
+    "walltime",
+    "account",
+    "system",
+    "jobs",
+    "scheduler",
+    "nodes_per_job",
+    "workers_per_node",
+    "cores_per_node",
+    "memory_per_node",
+    "worker_numeric_threads",
+    "worker_gpus",
+    "worker_cpu_affinity",
+    "worker_env",
+    "scheduler_interface",
+    "worker_interface",
+    "python_env_dir",
+    "dask_local_dir",
+    "log_dir",
+    "security",
+    "dashboard_port",
+    "death_timeout",
+    "worker_start_timeout",
+    "poll_interval",
+    "check_queue_limits",
+    "allow_login_node",
+    "dry_run",
+    "wait",
+    "worker_preload",
+    "warm_imports",
+    "xalt_libcrypto_fix",
+)
 
 
 @parameter.validate()
@@ -906,7 +1301,12 @@ def submit_dedicated(
     if not points:
         raise ValueError("points: at least one point")
     args = {name: value for name, value in locals().items() if name in _ARGUMENTS}
-    args |= {"jobs": "single", "scheduler": "dedicated_node", "nodes_per_job": 1, "allow_login_node": False}
+    args |= {
+        "jobs": "single",
+        "scheduler": "dedicated_node",
+        "nodes_per_job": 1,
+        "allow_login_node": False,
+    }
     return _dispatch(args, points=list(points))
 
 
@@ -914,9 +1314,13 @@ def _dispatch(args: dict, points: list | None):
     if args["jobs"] not in ("single", "per_node"):
         raise ValueError(f"jobs={args['jobs']!r}: 'single' or 'per_node'")
     if args["scheduler"] not in ("dedicated_node", "login"):
-        raise ValueError(f"scheduler={args['scheduler']!r}: 'dedicated_node' or 'login'")
+        raise ValueError(
+            f"scheduler={args['scheduler']!r}: 'dedicated_node' or 'login'"
+        )
     if args["check_queue_limits"] not in ("error", "warn", "off"):
-        raise ValueError(f"check_queue_limits={args['check_queue_limits']!r}: 'error', 'warn' or 'off'")
+        raise ValueError(
+            f"check_queue_limits={args['check_queue_limits']!r}: 'error', 'warn' or 'off'"
+        )
     if args["jobs"] == "single" and args["nodes_per_job"] != 1:
         raise ValueError("nodes_per_job applies to jobs='per_node'")
     settings = resolve(args)
@@ -925,13 +1329,17 @@ def _dispatch(args: dict, points: list | None):
     if slurm.in_allocation() and not settings.dry_run:
         if settings.number_of_nodes == 1 and settings.jobs == "single":
             return _local(settings)
-        raise RuntimeError("inside a job sbatch does not work on TACC's systems: use number_of_nodes=1 here (a "
-                           "local cluster on this node), or call tacc_client on a login node")
+        raise RuntimeError(
+            "inside a job sbatch does not work on TACC's systems: use number_of_nodes=1 here (a "
+            "local cluster on this node), or call tacc_client on a login node"
+        )
     login_modes = settings.jobs == "per_node" or settings.scheduler == "login"
     if login_modes and not args["allow_login_node"] and not settings.dry_run:
-        raise ValueError("this mode runs the Dask scheduler and your script on the login node: pass "
-                         "allow_login_node=True (keep the script light; heavy work belongs on compute nodes), or use "
-                         "scheduler='dedicated_node'")
+        raise ValueError(
+            "this mode runs the Dask scheduler and your script on the login node: pass "
+            "allow_login_node=True (keep the script light; heavy work belongs on compute nodes), or use "
+            "scheduler='dedicated_node'"
+        )
     if settings.jobs == "per_node":
         return _per_node(settings)
     if settings.scheduler == "login":
@@ -944,12 +1352,18 @@ def merged_preloads(extra: list[str], config=None) -> dict:
     configured preload may be a string, and a per-preload argv list gets an empty argv for each added module."""
     if not extra:
         return {}
-    get = (lambda key: config.get(key)) if config is not None else (lambda key: dask.config.get(key, default=None))
+    get = (
+        (lambda key: config.get(key))
+        if config is not None
+        else (lambda key: dask.config.get(key, default=None))
+    )
     preload = get("distributed.worker.preload")
     preload = [preload] if isinstance(preload, str) else list(preload or [])
     argv = get("distributed.worker.preload-argv")
     out = {"distributed.worker.preload": preload + list(extra)}
-    if argv and not isinstance(argv[0], str):  # one argv per preload: keep the lengths equal
+    if argv and not isinstance(
+        argv[0], str
+    ):  # one argv per preload: keep the lengths equal
         out["distributed.worker.preload-argv"] = list(argv) + [[] for _ in extra]
     return out
 
@@ -960,10 +1374,22 @@ def _local(settings: Settings):
     from toolviper.dask.client import local_client
 
     # the thread counts as worker_env, which wins over inherited values (TACC presets OMP_NUM_THREADS=1)
-    threads = {k: str(settings.numeric_threads) for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")}
+    threads = {
+        k: str(settings.numeric_threads)
+        for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
+    }
     env = {**threads, **settings.worker_env}
-    with dask.config.set(merged_preloads(settings.worker_preload)), placement.profile_cpu_map(settings.cpu_map):
-        return local_client(cores=settings.workers_per_node, memory_limit=settings.memory_per_worker,
-                            dask_local_dir=settings.dask_local_dir, dashboard_address=None,
-                            worker_numeric_threads=settings.numeric_threads, worker_gpus=settings.worker_gpus,
-                            worker_cpu_affinity=settings.worker_cpu_affinity, worker_env=env)
+    with (
+        dask.config.set(merged_preloads(settings.worker_preload)),
+        placement.profile_cpu_map(settings.cpu_map),
+    ):
+        return local_client(
+            cores=settings.workers_per_node,
+            memory_limit=settings.memory_per_worker,
+            dask_local_dir=settings.dask_local_dir,
+            dashboard_address=None,
+            worker_numeric_threads=settings.numeric_threads,
+            worker_gpus=settings.worker_gpus,
+            worker_cpu_affinity=settings.worker_cpu_affinity,
+            worker_env=env,
+        )

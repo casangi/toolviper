@@ -26,7 +26,11 @@ def interfaces(sysfs: str = "/sys") -> dict[str, dict]:
     for name, addresses in psutil.net_if_addrs().items():
         if name in stats and not stats[name].isup:
             continue
-        ipv4 = [(a.address, a.netmask) for a in addresses if a.family == socket.AF_INET and a.address]
+        ipv4 = [
+            (a.address, a.netmask)
+            for a in addresses
+            if a.family == socket.AF_INET and a.address
+        ]
         try:
             with open(os.path.join(sysfs, "class/net", name, "type")) as f:
                 kind = f.read().strip()
@@ -37,17 +41,26 @@ def interfaces(sysfs: str = "/sys") -> dict[str, dict]:
 
 
 def describe(found: dict[str, dict]) -> str:
-    return ", ".join(f"{name} ({'InfiniBand' if info['type'] == INFINIBAND_TYPE else 'type ' + (info['type'] or '?')}: "
-                     f"{', '.join(a for a, _ in info['ipv4']) or 'no IPv4'})" for name, info in sorted(found.items()))
+    return ", ".join(
+        f"{name} ({'InfiniBand' if info['type'] == INFINIBAND_TYPE else 'type ' + (info['type'] or '?')}: "
+        f"{', '.join(a for a, _ in info['ipv4']) or 'no IPv4'})"
+        for name, info in sorted(found.items())
+    )
 
 
 def scheduler_interface(found: dict[str, dict] | None = None) -> str:
     """The interface a scheduler listens on: the first InfiniBand interface (by name) with an IPv4 address."""
     found = interfaces() if found is None else found
-    candidates = sorted(name for name, info in found.items() if info["type"] == INFINIBAND_TYPE and info["ipv4"])
+    candidates = sorted(
+        name
+        for name, info in found.items()
+        if info["type"] == INFINIBAND_TYPE and info["ipv4"]
+    )
     if not candidates:
-        raise RuntimeError("no InfiniBand interface with an IPv4 address here: pass scheduler_interface "
-                           f"(interfaces: {describe(found)})")
+        raise RuntimeError(
+            "no InfiniBand interface with an IPv4 address here: pass scheduler_interface "
+            f"(interfaces: {describe(found)})"
+        )
     return candidates[0]
 
 
@@ -56,20 +69,28 @@ def scheduler_host(address: str) -> str:
     return urlparse(address if "://" in address else "tcp://" + address).hostname or ""
 
 
-def worker_interface(scheduler_address: str, found: dict[str, dict] | None = None) -> str:
+def worker_interface(
+    scheduler_address: str, found: dict[str, dict] | None = None
+) -> str:
     """The interface on the scheduler's subnet; InfiniBand first when several are."""
     found = interfaces() if found is None else found
     host = scheduler_host(scheduler_address)
     try:
-        target = ipaddress.IPv4Address(host if re.fullmatch(r"[\d.]+", host) else socket.gethostbyname(host))
+        target = ipaddress.IPv4Address(
+            host if re.fullmatch(r"[\d.]+", host) else socket.gethostbyname(host)
+        )
     except (OSError, ValueError) as e:
         raise RuntimeError(f"cannot resolve the scheduler's host {host!r}: {e}") from e
     matches = []
     for name, info in found.items():
         for address, netmask in info["ipv4"]:
-            if netmask and target in ipaddress.IPv4Network(f"{address}/{netmask}", strict=False):
+            if netmask and target in ipaddress.IPv4Network(
+                f"{address}/{netmask}", strict=False
+            ):
                 matches.append((info["type"] != INFINIBAND_TYPE, name))
     if not matches:
-        raise RuntimeError(f"no interface here is on the scheduler's subnet ({target}): pass worker_interface "
-                           f"(interfaces: {describe(found)})")
+        raise RuntimeError(
+            f"no interface here is on the scheduler's subnet ({target}): pass worker_interface "
+            f"(interfaces: {describe(found)})"
+        )
     return sorted(matches)[0][1]

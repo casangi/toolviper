@@ -375,7 +375,11 @@ def test_slurm_job_script_prologue_unsets_malloc_trim_threshold(monkeypatch, tmp
         raise Submitted
 
     monkeypatch.setattr(
-        client_module, "_dask_jobqueue", lambda: type("jobqueue", (), {"SLURMCluster": staticmethod(fake_slurm_cluster)})
+        client_module,
+        "_dask_jobqueue",
+        lambda: type(
+            "jobqueue", (), {"SLURMCluster": staticmethod(fake_slurm_cluster)}
+        ),
     )
     # Keep _set_up_dask from pointing the global temporary_directory at tmp_path.
     monkeypatch.setattr(client_module, "_set_up_dask", lambda local_directory: None)

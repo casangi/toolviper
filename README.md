@@ -77,7 +77,9 @@ client = slurm_cluster_client(
 
 One worker per GPU on a GPU node (each pinned to the cores near its GPU):
 ```python
-client = local_client(worker_gpus="all", worker_cpu_affinity="gpu_socket", memory_limit="200GB")
+client = local_client(
+    worker_gpus="all", worker_cpu_affinity="gpu_socket", memory_limit="200GB"
+)
 ```
 
 On TACC (here Horizon, from a login node; node 0 of the job runs the scheduler and your script). See

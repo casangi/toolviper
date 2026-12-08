@@ -35,7 +35,9 @@ class MenrvaClient(distributed.Client):
         #: callables run once by shutdown(), after the scheduler and cluster are closed (e.g. a TACC job's cleanup)
         self.on_shutdown = []
         if connect_by_address:
-            super().__init__(cluster.scheduler_address, security=getattr(cluster, "security", None))
+            super().__init__(
+                cluster.scheduler_address, security=getattr(cluster, "security", None)
+            )
             self._owned_cluster = cluster
         else:
             super().__init__(cluster)

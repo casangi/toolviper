@@ -9,7 +9,9 @@ Inside a job on one node (an `idev` session or a batch script), use `local_clien
 ```python
 from toolviper.dask.client import local_client
 
-client = local_client(worker_gpus="all", worker_cpu_affinity="gpu_socket", memory_limit="200GB")
+client = local_client(
+    worker_gpus="all", worker_cpu_affinity="gpu_socket", memory_limit="200GB"
+)
 ```
 
 - **`worker_gpus="all"`.** One worker per GPU. Each worker starts with `CUDA_VISIBLE_DEVICES` set to its GPU's UUID. Code that uses "the current device", such as AstroVIPER's GPU kernels, then uses that worker's GPU.
@@ -26,7 +28,9 @@ client = local_client(worker_gpus="all", worker_cpu_affinity="gpu_socket", memor
 from toolviper.dask.hpc import tacc_client
 
 if __name__ == "__main__":
-    client = tacc_client(number_of_nodes=4, queue="gpu", walltime="02:00:00")  # on Horizon
+    client = tacc_client(
+        number_of_nodes=4, queue="gpu", walltime="02:00:00"
+    )  # on Horizon
     ...  # build and compute the graph
 ```
 

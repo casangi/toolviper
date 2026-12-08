@@ -8,7 +8,10 @@ import distributed
 import toolviper.dask.menrva
 import toolviper.utils.console as console
 import toolviper.utils.logger as logger
-from toolviper.dask.client import _import_keeping_sigint, _keep_glibc_dynamic_mmap_threshold
+from toolviper.dask.client import (
+    _import_keeping_sigint,
+    _keep_glibc_dynamic_mmap_threshold,
+)
 
 colorize = console.Colorize()
 
@@ -55,7 +58,9 @@ def load_libraries(name: str, libs: str | list[str]) -> dict[str, bool]:
 
     def _load_library(_lib):
         if find_spec(_lib) is not None:
-            _import_keeping_sigint(_lib)  # dask_jobqueue's import would replace the SIGINT handler
+            _import_keeping_sigint(
+                _lib
+            )  # dask_jobqueue's import would replace the SIGINT handler
             return True, f"   {colorize.blue(_lib)} is available"
         return False, f"   {colorize.blue(_lib)} is unavailable"
 

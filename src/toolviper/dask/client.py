@@ -468,14 +468,22 @@ _PLACED_WORKER_TIMEOUT_S = 600
 
 
 def _placed_client(
-    placements, worker_env, memory_limit, dashboard_address, local_cache, worker_log_params, plugin_path
+    placements,
+    worker_env,
+    memory_limit,
+    dashboard_address,
+    local_cache,
+    worker_log_params,
+    plugin_path,
 ):
     """local_client's cluster of placed workers: start every worker (an error raises here), wait for them, and
     check each one. Variables a library reads when it loads (placement.LOAD_TIME_ENV, MALLOC_*) also go into the
     environment before the worker processes start, where they take effect."""
     env = {str(k): str(v) for k, v in (worker_env or {}).items()}
     load_time, remove = placement.start_environment(env)
-    pre_spawn = {f"distributed.nanny.pre-spawn-environ.{k}": v for k, v in load_time.items()}
+    pre_spawn = {
+        f"distributed.nanny.pre-spawn-environ.{k}": v for k, v in load_time.items()
+    }
     # A Nanny spawns its worker from this process's environment and takes its pre-spawn variables from it before its
     # Dask config (distributed's _get_env_variables), so an inherited value (TACC presets OMP_NUM_THREADS=1) would
     # win: set (or, for OpenMP placement variables given empty, remove) them here while the workers start, and put
@@ -505,7 +513,9 @@ def _placed_client(
                     os.environ[k] = v
         client = toolviper.dask.menrva.MenrvaClient(cluster)
         client.get_versions(check=True)
-        client.wait_for_workers(n_workers=len(placements), timeout=_PLACED_WORKER_TIMEOUT_S)
+        client.wait_for_workers(
+            n_workers=len(placements), timeout=_PLACED_WORKER_TIMEOUT_S
+        )
         client.worker_placement = placement.check_workers(client, placements, env)
     except BaseException as e:
         if client is not None:

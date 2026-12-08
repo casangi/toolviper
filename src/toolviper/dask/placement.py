@@ -35,9 +35,10 @@ import os
 import re
 import shutil
 import socket
-import sys
 import subprocess
-from typing import Any, Iterable
+import sys
+from collections.abc import Iterable
+from typing import Any
 
 import dask
 import distributed
@@ -54,13 +55,26 @@ PRELOAD = "toolviper.dask.placement"
 OPENMP_PLACEMENT = ("OMP_PROC_BIND", "OMP_PLACES", "GOMP_CPU_AFFINITY", "KMP_AFFINITY")
 #: Variables a library reads when it loads (thread pools, glibc's allocator), before the Nanny's per-worker
 #: environment reaches the worker; they go into the environment before the worker process starts instead.
-LOAD_TIME_ENV = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS",
-                 "VECLIB_MAXIMUM_THREADS", "GOTO_NUM_THREADS")
+LOAD_TIME_ENV = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "GOTO_NUM_THREADS",
+)
 #: Variables that carry the placement; a user's worker_env must not set them when the placement does.
 PLACEMENT_ENV = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")
 #: Variables reported by :func:`worker_report`, besides those of ``worker_env``.
-REPORTED_ENV = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
-                "OPENBLAS_NUM_THREADS", WORKER_CPUS, "VIPER_LOCAL_DIR")
+REPORTED_ENV = (
+    "CUDA_VISIBLE_DEVICES",
+    "CUDA_DEVICE_ORDER",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    WORKER_CPUS,
+    "VIPER_LOCAL_DIR",
+)
 
 
 # ------------------------------------------------------------------ CPU lists
@@ -122,7 +136,10 @@ def cpu_sockets(sysfs: str = "/sys") -> int:
 def allowed_cpus() -> list[int]:
     """The CPUs this process may run on (the job step's cgroup cpuset). Linux only."""
     if not hasattr(os, "sched_getaffinity"):
-        raise ValueError("worker_cpu_affinity needs Linux (os.sched_getaffinity); this is " + sys.platform)
+        raise ValueError(
+            "worker_cpu_affinity needs Linux (os.sched_getaffinity); this is "
+            + sys.platform
+        )
     return sorted(os.sched_getaffinity(0))
 
 
@@ -140,7 +157,12 @@ def is_load_time(name: str) -> bool:
     return name in LOAD_TIME_ENV or name.startswith("MALLOC_")
 
 
-def check_worker_env(worker_env: dict | None, worker_gpus, worker_cpu_affinity, environ: dict | None = None) -> dict:
+def check_worker_env(
+    worker_env: dict | None,
+    worker_gpus,
+    worker_cpu_affinity,
+    environ: dict | None = None,
+) -> dict:
     """``worker_env`` as strings, after refusing what would undo or contradict the placement: placement variables
     (CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER with worker_gpus; TOOLVIPER_WORKER_* always) and, with a CPU
     placement, OpenMP's own placement variables (in worker_env or inherited from ``environ``)."""
@@ -148,16 +170,24 @@ def check_worker_env(worker_env: dict | None, worker_gpus, worker_cpu_affinity, 
     env = {str(k): str(v) for k, v in (worker_env or {}).items()}
     internal = [k for k in env if k.startswith("TOOLVIPER_WORKER_")]
     if internal:
-        raise ValueError(f"worker_env must not set {internal}: they carry the placement")
+        raise ValueError(
+            f"worker_env must not set {internal}: they carry the placement"
+        )
     if worker_gpus is not None:
         cuda = [k for k in PLACEMENT_ENV if k in env]
         if cuda:
-            raise ValueError(f"worker_env sets {cuda}, which worker_gpus sets for each worker")
+            raise ValueError(
+                f"worker_env sets {cuda}, which worker_gpus sets for each worker"
+            )
     if worker_cpu_affinity is not None:
-        openmp = [k for k in OPENMP_PLACEMENT if binds_openmp(k, env.get(k, environ.get(k)))]
+        openmp = [
+            k for k in OPENMP_PLACEMENT if binds_openmp(k, env.get(k, environ.get(k)))
+        ]
         if openmp:
-            raise ValueError(f"{openmp} place OpenMP threads themselves, which worker_cpu_affinity already does: "
-                             "unset them (or give worker_env empty values for them, which unsets them in the workers)")
+            raise ValueError(
+                f"{openmp} place OpenMP threads themselves, which worker_cpu_affinity already does: "
+                "unset them (or give worker_env empty values for them, which unsets them in the workers)"
+            )
     return env
 
 
@@ -169,7 +199,9 @@ def binds_openmp(name: str, value: str | None) -> bool:
     if name == "OMP_PROC_BIND":
         return value.strip().lower() not in ("false",)
     if name == "KMP_AFFINITY":
-        return not ({"none", "disabled"} & {part.strip().lower() for part in value.split(",")})
+        return not (
+            {"none", "disabled"} & {part.strip().lower() for part in value.split(",")}
+        )
     return True
 
 
@@ -180,7 +212,9 @@ def _positions(worker_gpus):
     try:
         items = list(worker_gpus)
     except TypeError:
-        raise ValueError(f"worker_gpus={worker_gpus!r}: 'all' or a non-empty list of GPU positions") from None
+        raise ValueError(
+            f"worker_gpus={worker_gpus!r}: 'all' or a non-empty list of GPU positions"
+        ) from None
     out = []
     for item in items:
         if isinstance(item, bool):
@@ -188,7 +222,9 @@ def _positions(worker_gpus):
         try:
             out.append(operator.index(item))
         except TypeError:
-            raise ValueError(f"worker_gpus={worker_gpus!r}: GPU positions are integers") from None
+            raise ValueError(
+                f"worker_gpus={worker_gpus!r}: GPU positions are integers"
+            ) from None
     return out
 
 
@@ -198,23 +234,29 @@ def physical_cores(cpus: Iterable[int], sysfs: str = "/sys") -> list[list[int]]:
     cores: dict[tuple[int, ...], list[int]] = {}
     for cpu in cpus:
         base = os.path.join(sysfs, f"devices/system/cpu/cpu{cpu}/topology")
-        siblings = _read(os.path.join(base, "core_cpus_list")) or _read(os.path.join(base, "thread_siblings_list"))
+        siblings = _read(os.path.join(base, "core_cpus_list")) or _read(
+            os.path.join(base, "thread_siblings_list")
+        )
         key = tuple(parse_cpulist(siblings)) if siblings else (cpu,)
         cores.setdefault(key, []).append(cpu)
     return sorted(cores.values(), key=lambda core: core[0])
 
 
-def split_cores(cpus: Iterable[int], parts: int, sysfs: str = "/sys") -> list[list[int]]:
+def split_cores(
+    cpus: Iterable[int], parts: int, sysfs: str = "/sys"
+) -> list[list[int]]:
     """``cpus`` split into ``parts`` contiguous shares of whole physical cores, as equal as they can be (the first
     shares take the remainder)."""
     cores = physical_cores(cpus, sysfs)
     if parts > len(cores):
-        raise ValueError(f"{parts} workers cannot share {len(cores)} cores ({format_cpulist(cpus)}) a core or more each")
+        raise ValueError(
+            f"{parts} workers cannot share {len(cores)} cores ({format_cpulist(cpus)}) a core or more each"
+        )
     size, extra = divmod(len(cores), parts)
     shares, start = [], 0
     for i in range(parts):
         n = size + (1 if i < extra else 0)
-        shares.append(sorted(cpu for core in cores[start:start + n] for cpu in core))
+        shares.append(sorted(cpu for core in cores[start : start + n] for cpu in core))
         start += n
     return shares
 
@@ -234,7 +276,10 @@ class Gpu:
 def pci_key(bus: str) -> tuple[int, int, int, int]:
     """(domain, bus, device, function) of a PCI bus id in any of the forms nvidia-smi ("00000009:01:00.0"), CUDA
     ("0009:01:00.0") and sysfs ("0009:01:00.0") write."""
-    match = re.fullmatch(r"\s*(?:([0-9a-fA-F]+):)?([0-9a-fA-F]+):([0-9a-fA-F]+)\.([0-9a-fA-F])\s*", bus or "")
+    match = re.fullmatch(
+        r"\s*(?:([0-9a-fA-F]+):)?([0-9a-fA-F]+):([0-9a-fA-F]+)\.([0-9a-fA-F])\s*",
+        bus or "",
+    )
     if not match:
         raise ValueError(f"not a PCI bus id: {bus!r}")
     domain, number, device, function = match.groups()
@@ -250,15 +295,21 @@ def sysfs_bus_id(bus: str) -> str:
 def _nvidia_smi(nvidia_smi: str | None) -> str:
     exe = nvidia_smi or shutil.which("nvidia-smi")
     if not exe:
-        raise RuntimeError("worker_gpus needs nvidia-smi (the NVIDIA driver's tool) on the PATH")
+        raise RuntimeError(
+            "worker_gpus needs nvidia-smi (the NVIDIA driver's tool) on the PATH"
+        )
     return exe
 
 
 def node_gpus(nvidia_smi: str | None = None) -> list[Gpu]:
     """Every GPU of the node, in nvidia-smi's order (PCI bus order)."""
     exe = _nvidia_smi(nvidia_smi)
-    done = subprocess.run([exe, "--query-gpu=index,uuid,pci.bus_id", "--format=csv,noheader"],
-                          capture_output=True, text=True, timeout=60)
+    done = subprocess.run(
+        [exe, "--query-gpu=index,uuid,pci.bus_id", "--format=csv,noheader"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     if done.returncode != 0:
         raise RuntimeError(f"nvidia-smi failed: {(done.stderr or done.stdout).strip()}")
     gpus = []
@@ -269,7 +320,11 @@ def node_gpus(nvidia_smi: str | None = None) -> list[Gpu]:
     return gpus
 
 
-def visible_gpus(environ: dict | None = None, nvidia_smi: str | None = None, gpus: list[Gpu] | None = None) -> list[Gpu]:
+def visible_gpus(
+    environ: dict | None = None,
+    nvidia_smi: str | None = None,
+    gpus: list[Gpu] | None = None,
+) -> list[Gpu]:
     """The GPUs this process may use, in CUDA's order: the node's GPUs, filtered and ordered by
     ``CUDA_VISIBLE_DEVICES`` when it is set (GPU UUIDs, unique UUID prefixes, or nvidia-smi indices)."""
     environ = os.environ if environ is None else environ
@@ -282,7 +337,9 @@ def visible_gpus(environ: dict | None = None, nvidia_smi: str | None = None, gpu
         if not item:
             continue
         if item.startswith("MIG-"):
-            raise ValueError(f"CUDA_VISIBLE_DEVICES={visible}: MIG devices are not supported")
+            raise ValueError(
+                f"CUDA_VISIBLE_DEVICES={visible}: MIG devices are not supported"
+            )
         if item.startswith("GPU-"):
             matches = [g for g in gpus if g.uuid.startswith(item)]
         elif item.lstrip("-").isdigit():
@@ -290,8 +347,10 @@ def visible_gpus(environ: dict | None = None, nvidia_smi: str | None = None, gpu
                 break  # CUDA stops at the first invalid entry
             matches = [g for g in gpus if g.index == int(item)]
             if environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
-                logger.info(f"CUDA_VISIBLE_DEVICES={visible} uses indices without CUDA_DEVICE_ORDER=PCI_BUS_ID: read as "
-                            "nvidia-smi's (PCI bus) indices")
+                logger.info(
+                    f"CUDA_VISIBLE_DEVICES={visible} uses indices without CUDA_DEVICE_ORDER=PCI_BUS_ID: read as "
+                    "nvidia-smi's (PCI bus) indices"
+                )
         else:
             raise ValueError(f"CUDA_VISIBLE_DEVICES={visible}: cannot read {item!r}")
         if len(matches) != 1:
@@ -304,7 +363,12 @@ def visible_gpus(environ: dict | None = None, nvidia_smi: str | None = None, gpu
 def topo_cpu_affinity(nvidia_smi: str | None = None) -> dict[int, str]:
     """The ``CPU Affinity`` column of ``nvidia-smi topo -m`` per GPU index ({} when it cannot be read)."""
     try:
-        done = subprocess.run([_nvidia_smi(nvidia_smi), "topo", "-m"], capture_output=True, text=True, timeout=60)
+        done = subprocess.run(
+            [_nvidia_smi(nvidia_smi), "topo", "-m"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return {}
     return parse_topo(done.stdout) if done.returncode == 0 else {}
@@ -320,13 +384,22 @@ def parse_topo(text: str) -> dict[int, str]:
     for line in lines:
         cells = line.split("\t")
         match = re.fullmatch(r"GPU(\d+)", cells[0].strip()) if cells else None
-        if match and len(cells) > column and re.fullmatch(r"[\d,\-]+", cells[column].strip()):
+        if (
+            match
+            and len(cells) > column
+            and re.fullmatch(r"[\d,\-]+", cells[column].strip())
+        ):
             out[int(match.group(1))] = cells[column].strip()
     return out
 
 
-def gpu_cpus(gpu: Gpu, online: list[int], topo: dict[int, str] | None = None, cpu_map: dict | None = None,
-             sysfs: str = "/sys") -> tuple[list[int], str]:
+def gpu_cpus(
+    gpu: Gpu,
+    online: list[int],
+    topo: dict[int, str] | None = None,
+    cpu_map: dict | None = None,
+    sysfs: str = "/sys",
+) -> tuple[list[int], str]:
     """The CPUs near ``gpu`` and where that came from: the first of sysfs ``local_cpulist``, sysfs NUMA node, ``nvidia-smi
     topo -m`` and ``cpu_map`` (a cluster profile's {nvidia-smi index: CPU list}) that names a proper subset of the
     node's CPUs, else every online CPU ("node")."""
@@ -335,7 +408,12 @@ def gpu_cpus(gpu: Gpu, online: list[int], topo: dict[int, str] | None = None, cp
     candidates = [("sysfs local_cpulist", _read(os.path.join(device, "local_cpulist")))]
     numa = _read(os.path.join(device, "numa_node"))
     if numa and numa.lstrip("-").isdigit() and int(numa) >= 0:
-        candidates.append((f"sysfs NUMA node {numa}", _read(os.path.join(sysfs, f"devices/system/node/node{numa}/cpulist"))))
+        candidates.append(
+            (
+                f"sysfs NUMA node {numa}",
+                _read(os.path.join(sysfs, f"devices/system/node/node{numa}/cpulist")),
+            )
+        )
     candidates.append(("nvidia-smi topo -m", (topo or {}).get(gpu.index)))
     candidates.append(("cluster profile", (cpu_map or {}).get(gpu.index)))
     for source, text in candidates:
@@ -351,7 +429,9 @@ def gpu_cpus(gpu: Gpu, online: list[int], topo: dict[int, str] | None = None, cp
 
 #: A cluster profile's {nvidia-smi index: CPU list}, the last source for "gpu_socket" when no map is passed to
 #: :func:`plan`; set with :func:`profile_cpu_map` (toolviper.dask.hpc's one-node mode, through local_client).
-PROFILE_CPU_MAP: contextvars.ContextVar[dict | None] = contextvars.ContextVar("PROFILE_CPU_MAP", default=None)
+PROFILE_CPU_MAP: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "PROFILE_CPU_MAP", default=None
+)
 
 
 @contextlib.contextmanager
@@ -361,7 +441,6 @@ def profile_cpu_map(cpu_map: dict | None):
         yield
     finally:
         PROFILE_CPU_MAP.reset(token)
-
 
 
 @dataclasses.dataclass
@@ -378,22 +457,41 @@ class Placement:
         """The worker's environment: its GPU, the CUDA device order, and its CPU set."""
         env = {}
         if self.gpu is not None:
-            env |= {"CUDA_VISIBLE_DEVICES": self.gpu.uuid, "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-                    WORKER_GPU_UUID: self.gpu.uuid, WORKER_GPU_BUS: self.gpu.pci_bus_id}
+            env |= {
+                "CUDA_VISIBLE_DEVICES": self.gpu.uuid,
+                "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+                WORKER_GPU_UUID: self.gpu.uuid,
+                WORKER_GPU_BUS: self.gpu.pci_bus_id,
+            }
         if self.cpus is not None:
             env[WORKER_CPUS] = format_cpulist(self.cpus)
         return env
 
     def describe(self) -> dict[str, Any]:
-        return {"worker": self.worker, "gpu_index": self.gpu.index if self.gpu else None,
-                "gpu_uuid": self.gpu.uuid if self.gpu else None, "gpu_pci_bus_id": self.gpu.pci_bus_id if self.gpu else None,
-                "cpus": format_cpulist(self.cpus) if self.cpus is not None else None, "cpu_source": self.cpu_source}
+        return {
+            "worker": self.worker,
+            "gpu_index": self.gpu.index if self.gpu else None,
+            "gpu_uuid": self.gpu.uuid if self.gpu else None,
+            "gpu_pci_bus_id": self.gpu.pci_bus_id if self.gpu else None,
+            "cpus": format_cpulist(self.cpus) if self.cpus is not None else None,
+            "cpu_source": self.cpu_source,
+        }
 
 
-def plan(n_workers: int | None = None, worker_gpus: str | list[int] | None = None,
-         worker_cpu_affinity: str | list | None = None, *, environ: dict | None = None, allowed: list[int] | None = None,
-         online: list[int] | None = None, gpus: list[Gpu] | None = None, topo: dict[int, str] | None = None,
-         cpu_map: dict | None = None, nvidia_smi: str | None = None, sysfs: str = "/sys") -> list[Placement]:
+def plan(
+    n_workers: int | None = None,
+    worker_gpus: str | list[int] | None = None,
+    worker_cpu_affinity: str | list | None = None,
+    *,
+    environ: dict | None = None,
+    allowed: list[int] | None = None,
+    online: list[int] | None = None,
+    gpus: list[Gpu] | None = None,
+    topo: dict[int, str] | None = None,
+    cpu_map: dict | None = None,
+    nvidia_smi: str | None = None,
+    sysfs: str = "/sys",
+) -> list[Placement]:
     """One placement per worker.
 
     Parameters
@@ -422,51 +520,73 @@ def plan(n_workers: int | None = None, worker_gpus: str | list[int] | None = Non
     if worker_gpus is None:
         if worker_cpu_affinity == "gpu_socket":
             raise ValueError("worker_cpu_affinity='gpu_socket' needs worker_gpus")
-        explicit = worker_cpu_affinity if isinstance(worker_cpu_affinity, list) else None
+        explicit = (
+            worker_cpu_affinity if isinstance(worker_cpu_affinity, list) else None
+        )
         count = n_workers or (len(explicit) if explicit else None)
         if not count:
-            raise ValueError("give the number of workers (cores) or a CPU list per worker")
+            raise ValueError(
+                "give the number of workers (cores) or a CPU list per worker"
+            )
         chosen = [None] * count
     else:
         visible = visible_gpus(environ, nvidia_smi, gpus)
         if not visible:
-            raise ValueError("worker_gpus: this process sees no GPU (nvidia-smi lists none, or CUDA_VISIBLE_DEVICES hides "
-                             "them all)")
+            raise ValueError(
+                "worker_gpus: this process sees no GPU (nvidia-smi lists none, or CUDA_VISIBLE_DEVICES hides "
+                "them all)"
+            )
         if worker_gpus == "all":
             if n_workers not in (None, len(visible)):
-                raise ValueError(f"worker_gpus='all' gives one worker per GPU ({len(visible)}), not {n_workers}: pass a "
-                                 "list of GPU positions instead (repeats share a GPU)")
+                raise ValueError(
+                    f"worker_gpus='all' gives one worker per GPU ({len(visible)}), not {n_workers}: pass a "
+                    "list of GPU positions instead (repeats share a GPU)"
+                )
             chosen = list(visible)
         elif isinstance(worker_gpus, list) and worker_gpus:
             bad = [i for i in worker_gpus if not 0 <= i < len(visible)]
             if bad:
-                raise ValueError(f"worker_gpus {bad}: this process sees {len(visible)} GPUs (positions 0-{len(visible) - 1})")
+                raise ValueError(
+                    f"worker_gpus {bad}: this process sees {len(visible)} GPUs (positions 0-{len(visible) - 1})"
+                )
             if n_workers not in (None, len(worker_gpus)):
-                raise ValueError(f"worker_gpus lists {len(worker_gpus)} workers, cores is {n_workers}")
+                raise ValueError(
+                    f"worker_gpus lists {len(worker_gpus)} workers, cores is {n_workers}"
+                )
             chosen = [visible[i] for i in worker_gpus]
         else:
-            raise ValueError(f"worker_gpus={worker_gpus!r}: 'all' or a non-empty list of GPU positions")
+            raise ValueError(
+                f"worker_gpus={worker_gpus!r}: 'all' or a non-empty list of GPU positions"
+            )
     count = len(chosen)
 
     if worker_cpu_affinity is None:
         return [Placement(i, gpu, None) for i, gpu in enumerate(chosen)]
     if isinstance(worker_cpu_affinity, list):
         if len(worker_cpu_affinity) != count:
-            raise ValueError(f"worker_cpu_affinity lists {len(worker_cpu_affinity)} CPU sets for {count} workers")
+            raise ValueError(
+                f"worker_cpu_affinity lists {len(worker_cpu_affinity)} CPU sets for {count} workers"
+            )
         placements = []
-        for i, (gpu, cpus) in enumerate(zip(chosen, worker_cpu_affinity)):
+        for i, (gpu, cpus) in enumerate(zip(chosen, worker_cpu_affinity, strict=True)):
             wanted = parse_cpulist(cpus)
             usable = sorted(set(wanted) & set(allowed))
             if not usable:
-                raise ValueError(f"worker {i}: none of its CPUs ({format_cpulist(wanted)}) is allowed here "
-                                 f"({format_cpulist(allowed)})")
+                raise ValueError(
+                    f"worker {i}: none of its CPUs ({format_cpulist(wanted)}) is allowed here "
+                    f"({format_cpulist(allowed)})"
+                )
             if len(usable) < len(wanted):
-                logger.info(f"worker {i}: CPUs {format_cpulist(sorted(set(wanted) - set(allowed)))} are not allowed "
-                            f"here; it runs on {format_cpulist(usable)}")
+                logger.info(
+                    f"worker {i}: CPUs {format_cpulist(sorted(set(wanted) - set(allowed)))} are not allowed "
+                    f"here; it runs on {format_cpulist(usable)}"
+                )
             placements.append(Placement(i, gpu, usable, "explicit"))
         return placements
     if worker_cpu_affinity != "gpu_socket":
-        raise ValueError(f"worker_cpu_affinity={worker_cpu_affinity!r}: 'gpu_socket' or a CPU list per worker")
+        raise ValueError(
+            f"worker_cpu_affinity={worker_cpu_affinity!r}: 'gpu_socket' or a CPU list per worker"
+        )
 
     topo = topo_cpu_affinity(nvidia_smi) if topo is None else topo
     near, sources = {}, {}
@@ -474,12 +594,16 @@ def plan(n_workers: int | None = None, worker_gpus: str | list[int] | None = Non
         cpus, source = gpu_cpus(gpu, online, topo, cpu_map, sysfs)
         near[gpu], sources[gpu] = cpus, source
         if source == "node" and cpu_sockets(sysfs) > 1:
-            logger.info(f"GPU {gpu.index}: no CPU list narrower than the node's; its workers share the node's CPUs")
+            logger.info(
+                f"GPU {gpu.index}: no CPU list narrower than the node's; its workers share the node's CPUs"
+            )
         if source.startswith("sysfs") and topo.get(gpu.index):
             listed = set(parse_cpulist(topo[gpu.index])) & set(online)
             if listed != set(online) and listed != set(cpus):
-                logger.info(f"GPU {gpu.index}: {source} gives CPUs {format_cpulist(cpus)}, nvidia-smi topo -m "
-                            f"{format_cpulist(listed)}; using {source}")
+                logger.info(
+                    f"GPU {gpu.index}: {source} gives CPUs {format_cpulist(cpus)}, nvidia-smi topo -m "
+                    f"{format_cpulist(listed)}; using {source}"
+                )
     # Workers whose GPUs are near the same CPUs share those CPUs (limited to the allowed ones), core by core, in order.
     groups: dict[tuple[int, ...], list[int]] = {}
     for i, gpu in enumerate(chosen):
@@ -488,9 +612,13 @@ def plan(n_workers: int | None = None, worker_gpus: str | list[int] | None = Non
     for cpus, members in groups.items():
         usable = sorted(set(cpus) & set(allowed))
         if not usable:
-            raise ValueError(f"none of the CPUs near GPU(s) {sorted({chosen[i].index for i in members})} "
-                             f"({format_cpulist(cpus)}) is allowed here ({format_cpulist(allowed)})")
-        for i, share in zip(members, split_cores(usable, len(members), sysfs)):
+            raise ValueError(
+                f"none of the CPUs near GPU(s) {sorted({chosen[i].index for i in members})} "
+                f"({format_cpulist(cpus)}) is allowed here ({format_cpulist(allowed)})"
+            )
+        for i, share in zip(
+            members, split_cores(usable, len(members), sysfs), strict=True
+        ):
             placements[i] = Placement(i, chosen[i], share, sources[chosen[i]])
     return placements  # type: ignore[return-value]
 
@@ -509,7 +637,9 @@ class PlacedCluster(distributed.LocalCluster):
         options = self.new_spec["options"]
         preload = options.get("preload")
         argv = options.get("preload_argv")
-        if preload is None:  # the Worker would read the Dask config only when no preload is given
+        if (
+            preload is None
+        ):  # the Worker would read the Dask config only when no preload is given
             preload = dask.config.get("distributed.worker.preload") or []
             argv = dask.config.get("distributed.worker.preload-argv") or []
         preload = [preload] if isinstance(preload, str) else list(preload)
@@ -524,9 +654,14 @@ class PlacedCluster(distributed.LocalCluster):
     def new_worker_spec(self):
         free = [i for i in range(len(self._worker_envs)) if i not in self.worker_spec]
         if not free:
-            raise ValueError(f"this cluster places {len(self._worker_envs)} workers and cannot scale beyond them")
+            raise ValueError(
+                f"this cluster places {len(self._worker_envs)} workers and cannot scale beyond them"
+            )
         spec = copy.deepcopy(self.new_spec)
-        spec["options"]["env"] = {**(spec["options"].get("env") or {}), **self._worker_envs[free[0]]}
+        spec["options"]["env"] = {
+            **(spec["options"].get("env") or {}),
+            **self._worker_envs[free[0]],
+        }
         return {free[0]: spec}
 
     def start_planned(self) -> None:
@@ -583,7 +718,10 @@ def cuda_pci_bus_ids() -> list[str] | None:
     buses = []
     for ordinal in range(count.value):
         device, text = ctypes.c_int(), ctypes.create_string_buffer(64)
-        if cuda.cuDeviceGet(ctypes.byref(device), ordinal) != 0 or cuda.cuDeviceGetPCIBusId(text, 64, device) != 0:
+        if (
+            cuda.cuDeviceGet(ctypes.byref(device), ordinal) != 0
+            or cuda.cuDeviceGetPCIBusId(text, 64, device) != 0
+        ):
             return None
         buses.append(text.value.decode())
     return buses
@@ -596,9 +734,15 @@ def worker_report(env_names: Iterable[str] = (), dask_worker=None) -> dict[str, 
     name = getattr(dask_worker, "name", None)
     names = list(REPORTED_ENV) + [n for n in env_names if n not in REPORTED_ENV]
     pinned = os.environ.get(WORKER_CPUS) and os.path.isdir("/proc/self/task")
-    report = {"pid": os.getpid(), "host": socket.gethostname(), "name": name, "threads": thread_cpus() if pinned else {},
-              "env": {n: os.environ[n] for n in names if n in os.environ},
-              "planned_gpu_uuid": os.environ.get(WORKER_GPU_UUID), "planned_gpu_bus": os.environ.get(WORKER_GPU_BUS)}
+    report = {
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "name": name,
+        "threads": thread_cpus() if pinned else {},
+        "env": {n: os.environ[n] for n in names if n in os.environ},
+        "planned_gpu_uuid": os.environ.get(WORKER_GPU_UUID),
+        "planned_gpu_bus": os.environ.get(WORKER_GPU_BUS),
+    }
     if os.environ.get(WORKER_GPU_BUS):
         report["cuda_pci_bus_ids"] = cuda_pci_bus_ids()
     return report
@@ -608,26 +752,42 @@ def problems(report: dict[str, Any]) -> list[str]:
     """How a worker's report differs from its placement: CUDA must show exactly its GPU, and every thread must run on
     its CPUs."""
     found = []
-    who = f"worker {report.get('name')} (pid {report.get('pid')} on {report.get('host')})"
+    who = (
+        f"worker {report.get('name')} (pid {report.get('pid')} on {report.get('host')})"
+    )
     bus = report.get("planned_gpu_bus")
     if bus:
         seen = report.get("cuda_pci_bus_ids")
         if seen is None:
-            found.append(f"{who}: CUDA cannot be initialized (no NVIDIA driver?), so its GPU cannot be checked")
+            found.append(
+                f"{who}: CUDA cannot be initialized (no NVIDIA driver?), so its GPU cannot be checked"
+            )
         elif [pci_key(b) for b in seen] != [pci_key(bus)]:
-            found.append(f"{who}: CUDA shows {seen or 'no GPU'}, not only its GPU {bus} (was CUDA initialized at "
-                         "import time, e.g. at a script's top level outside `if __name__ == '__main__':`?)")
+            found.append(
+                f"{who}: CUDA shows {seen or 'no GPU'}, not only its GPU {bus} (was CUDA initialized at "
+                "import time, e.g. at a script's top level outside `if __name__ == '__main__':`?)"
+            )
     planned = report.get("env", {}).get(WORKER_CPUS)
     if planned:
         cpus = set(parse_cpulist(planned))
-        outside = {tid: mask for tid, mask in report.get("threads", {}).items() if not set(parse_cpulist(mask)) <= cpus}
+        outside = {
+            tid: mask
+            for tid, mask in report.get("threads", {}).items()
+            if not set(parse_cpulist(mask)) <= cpus
+        }
         if outside:
-            found.append(f"{who}: threads {sorted(outside)} run outside its CPUs {planned} "
-                         f"({', '.join(sorted(set(outside.values())))})")
+            found.append(
+                f"{who}: threads {sorted(outside)} run outside its CPUs {planned} "
+                f"({', '.join(sorted(set(outside.values())))})"
+            )
     return found
 
 
-def check_workers(client: distributed.Client, placements: list[Placement], env_names: Iterable[str] = ()) -> dict:
+def check_workers(
+    client: distributed.Client,
+    placements: list[Placement],
+    env_names: Iterable[str] = (),
+) -> dict:
     """Every worker's report, checked against its placement; raises RuntimeError listing every mismatch. Returns
     {worker address: report with its planned placement}."""
     env_names = list(env_names)
@@ -636,17 +796,23 @@ def check_workers(client: distributed.Client, placements: list[Placement], env_n
     by_worker = {p.worker: p for p in placements}
     for address, report in reports.items():
         if isinstance(report, BaseException):
-            found.append(f"worker {address}: the check failed: {type(report).__name__}: {report}")
+            found.append(
+                f"worker {address}: the check failed: {type(report).__name__}: {report}"
+            )
             continue
         planned = by_worker.get(report.get("name"))
         report["placement"] = planned.describe() if planned else None
         if planned is None:
-            found.append(f"worker {address} ({report.get('name')!r}) is not one of the planned workers")
+            found.append(
+                f"worker {address} ({report.get('name')!r}) is not one of the planned workers"
+            )
         found += problems(report)
         out[address] = report
     missing = sorted(set(by_worker) - {r.get("name") for r in out.values()})
     if missing:
         found.append(f"planned workers {missing} did not report")
     if found:
-        raise RuntimeError("the workers do not run where they were placed:\n  " + "\n  ".join(found))
+        raise RuntimeError(
+            "the workers do not run where they were placed:\n  " + "\n  ".join(found)
+        )
     return out
