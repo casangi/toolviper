@@ -146,7 +146,9 @@ def test_process_entry_(tmp_path):
     test_file.write_text("content")
     file_hash = hashlib.sha256(b"content").hexdigest()
 
-    with patch("toolviper.utils.data.get_file_size", return_value={"test": 123}):
+    with patch(
+        "toolviper.utils.data.cloudflare.get_file_size", return_value={"test": 123}
+    ):
         process_entry_(
             file=str(test_file),
             path="verification",

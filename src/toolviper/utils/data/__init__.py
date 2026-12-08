@@ -1,9 +1,10 @@
-from toolviper.utils.data.cloudflare import (
+from toolviper.utils.data.dvc import (
     download,
+    get_file_info,
     get_file_size,
     get_files,
     list_files,
-    update,
+    verify,
     version,
 )
 

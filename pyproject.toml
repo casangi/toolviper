@@ -26,7 +26,8 @@ dependencies = [
     'tqdm',
     'xarray',
     'dvc',
-    'dvc-s3'
+    'dvc-s3',
+    'pyyaml',
 ]
 
 [project.optional-dependencies]
