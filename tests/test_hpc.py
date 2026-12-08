@@ -902,9 +902,10 @@ def test_numeric_threads_default_to_the_smallest_cpu_share(login_node):
 
 
 def test_a_failed_tls_write_does_not_break_the_threads_other_connections(tmp_path):
-    """A write to a peer that has gone fails with BrokenPipeError. On Pythons before 3.14.11 that left an error on the
-    thread's OpenSSL queue (python/cpython#158313), and every later would-block read on that thread raised it too, so
-    Tornado closed the thread's healthy connections. The clusters' TLS sockets clear the queue."""
+    """A write to a peer that has gone fails. Where it fails as a socket error (BrokenPipeError: Linux, OpenSSL 3.2 and
+    later), Pythons before 3.14.11 left that error on the thread's OpenSSL queue (python/cpython#158313), and every
+    later would-block read on that thread raised it too, so Tornado closed the thread's healthy connections. The
+    clusters' TLS sockets clear the queue. (Other builds report the write as an SSLError, which Python clears.)"""
     import socket
     import ssl
 
@@ -933,7 +934,7 @@ def test_a_failed_tls_write_does_not_break_the_threads_other_connections(tmp_pat
     healthy, healthy_peer = connection()
     gone, gone_peer = connection()
     gone_peer.close()
-    with pytest.raises(BrokenPipeError):
+    with pytest.raises(OSError):
         for _ in range(100):
             gone.send(b"x" * 1024)
     with pytest.raises(
