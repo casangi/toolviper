@@ -12,9 +12,9 @@ requires-python = ">= 3.11, < 3.15"
 
 dependencies = [
     'cerberus',
-    'dask>=2026.8.0',
+    'dask>=2026.11.0',
     'dask_jobqueue',
-    'distributed>=2026.8.0',
+    'distributed>=2026.11.0',
     'numpy',
     'psutil',
     'rich',
@@ -29,10 +29,15 @@ dependencies = [
 
 [project.optional-dependencies]
 test = [
+    'cryptography',
     'pytest',
     'pytest-cov',
     'pytest-html',
     'pre-commit'
+]
+
+hpc = [
+    'cryptography'
 ]
 
 interactive = [
@@ -62,6 +67,7 @@ docs = [
 ]
 
 all = [
+    'cryptography',
     'pre-commit',
     'pytest',
     'pytest-cov',

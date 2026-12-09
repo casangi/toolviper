@@ -13,6 +13,8 @@ ToolVIPER provides a suite of high-level tools designed to simplify Dask cluster
 ## Features
 
 - **Dask Cluster Management**: Easily create and manage local or SLURM-based Dask clusters with optimized configurations.
+- **One GPU per worker**: `local_client(worker_gpus="all", worker_cpu_affinity="gpu_socket")` gives each worker its own GPU and that GPU's cores, and checks every worker at start-up.
+- **TACC clusters**: `toolviper.dask.hpc.tacc_client` runs Dask on TACC's Horizon, Vista, Stampede3 and Lonestar6 with job scripts their Slurm accepts, queue-limit checks and TLS ([Running on TACC](docs/tacc.md)).
 - **Unified Logging**: Structured, colorized, and worker-aware logging system.
 - **Resource Profiling**: Built-in decorators to monitor CPU and memory usage of functions.
 - **Interactive Utilities**: Enhanced data display for Jupyter notebooks, including interactive JSON and HTML views for complex dictionaries.
@@ -32,6 +34,7 @@ pip install toolviper
 ### With Optional Dependencies
 ToolVIPER offers several optional dependency sets:
 - `test`: For running tests and linting (`pytest`, `pre-commit`, etc.)
+- `hpc`: For `tacc_client`'s encrypted multi-node clusters (`cryptography`)
 - `interactive`: For Jupyter/IPython support (`jupyterlab`, `matplotlib`, `ipympl`, etc.)
 - `docs`: For building documentation (`sphinx`, `nbsphinx`, etc.)
 - `all`: Installs all optional dependencies.
@@ -70,6 +73,22 @@ client = slurm_cluster_client(
     dask_local_dir="/tmp/dask",
     dask_log_dir="dask_logs",
 )
+```
+
+One worker per GPU on a GPU node (each pinned to the cores near its GPU):
+```python
+client = local_client(
+    worker_gpus="all", worker_cpu_affinity="gpu_socket", memory_limit="200GB"
+)
+```
+
+On TACC (here Horizon, from a login node; node 0 of the job runs the scheduler and your script). See
+[Running on TACC](docs/tacc.md) for the modes, queue limits and security:
+```python
+from toolviper.dask.hpc import tacc_client
+
+if __name__ == "__main__":
+    client = tacc_client(number_of_nodes=4, queue="gpu", walltime="02:00:00")
 ```
 
 ### 2. Logging

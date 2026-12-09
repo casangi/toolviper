@@ -25,9 +25,20 @@ class MenrvaClient(distributed.Client):
     """
 
     def __init__(self, cluster):
+        #: callables run once by shutdown(), after the scheduler and cluster are closed (e.g. a TACC job's cleanup)
+        self.on_shutdown = []
         super().__init__(cluster)
 
         self.n_workers = len(cluster.workers.keys())
+
+    def shutdown(self):
+        """Shut down the scheduler and workers, then run the on_shutdown callables."""
+        try:
+            return super().shutdown()
+        finally:
+            callbacks, self.on_shutdown = list(getattr(self, "on_shutdown", [])), []
+            for callback in callbacks:
+                callback()
 
     def _repr_html_(self):
         try:
