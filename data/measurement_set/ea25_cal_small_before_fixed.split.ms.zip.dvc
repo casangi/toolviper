@@ -1,0 +1,8 @@
+outs:
+- md5: 060be862b9675291a736314c0bb7bf14
+  size: 150170225
+  hash: md5
+  path: ea25_cal_small_before_fixed.split.ms.zip
+  meta:
+    dtype: MSv2
+    tags: astrohack,vla,holography

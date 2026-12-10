@@ -20,9 +20,9 @@ def open_json(file: str) -> dict | NoReturn:
     return json_file
 
 
-def calculate_checksum(file: str) -> str:
+def calculate_checksum(file: str, type: str = "sha256") -> str:
     with open(file, "rb") as file_:
-        digest = hashlib.file_digest(file_, "sha256")
+        digest = hashlib.file_digest(file_, type)
 
     return digest.hexdigest()
 
@@ -118,7 +118,9 @@ def process_entry_(
     if str(filename).endswith(".zip"):
         file_key = str(filename.name).split(".zip")[0]
 
-    size = toolviper.utils.data.get_file_size(path=str(filename.parent))[file_key]
+    size = toolviper.utils.data.cloudflare.get_file_size(path=str(filename.parent))[
+        file_key
+    ]
 
     metadata = {
         "file": filename.name,

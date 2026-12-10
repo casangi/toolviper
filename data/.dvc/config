@@ -1,0 +1,6 @@
+[core]
+    remote = radps-public-ro
+['remote "radps-public-ro"']
+    url = https://pub-5e90293fef5840dab5730af1831ebdda.r2.dev/dvc
+['remote "radps-public"']
+    url = s3://rapds-public/dvc
