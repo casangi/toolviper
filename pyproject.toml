@@ -6,7 +6,7 @@ authors = [
     {name = "Joshua Hoskins", email="jhoskins@nrao.edu"},
     {name = "Jan-Willem Steeb", email="jsteeb@nrao.edu"}
 ]
-license = {file = "LICENSE"}
+license = "BSD-3-Clause"
 readme = "README.md"
 requires-python = ">= 3.11, < 3.15"
 
